@@ -13,78 +13,182 @@ export interface LoftRing {
   pleatAmp?: number;
 }
 
+export interface GarmentUVRegion {
+  /** Horizontal UV span inside the Front half of the atlas (default [0, 0.5]) */
+  frontU?: [number, number];
+  /** Horizontal UV span inside the Back half of the atlas (default [0.5, 1.0]) */
+  backU?: [number, number];
+  /** Vertical UV span [bottomV, topV] (default [0, 1]) */
+  vRange?: [number, number];
+}
+
+/**
+ * Computes seam-free U coordinate inside a combined Front [0..0.5] + Back [0.5..1.0] UV atlas.
+ * Uses a mild angular + planar blend so chest/back prints keep natural orthographic proportions
+ * while wrapping smoothly around side seams without stretching.
+ */
+function computeAtlasU(
+  theta: number,
+  isFront: boolean,
+  frontU: [number, number],
+  backU: [number, number]
+): number {
+  const twoPi = Math.PI * 2;
+  // Normalize theta to [-pi/2, 3*pi/2]
+  const a = (((theta + Math.PI * 0.5) % twoPi) + twoPi) % twoPi - Math.PI * 0.5;
+
+  if (isFront) {
+    // a in [-pi/2, +pi/2]: -pi/2 (-X, viewer's left) -> 0 (+Z, center) -> +pi/2 (+X, viewer's right)
+    const clamped = Math.max(-Math.PI * 0.5, Math.min(Math.PI * 0.5, a));
+    const angular = (clamped + Math.PI * 0.5) / Math.PI;
+    const planar = (Math.sin(clamped) + 1) * 0.5;
+    const t = Math.max(0, Math.min(1, 0.65 * angular + 0.35 * planar));
+    return frontU[0] + t * (frontU[1] - frontU[0]);
+  }
+
+  // Back hemisphere: a in [+pi/2, +3*pi/2]: +pi/2 (+X, viewer's left from behind) -> pi (-Z, center) -> 3*pi/2 (-X, viewer's right)
+  const clamped = Math.max(Math.PI * 0.5, Math.min(Math.PI * 1.5, a));
+  const angular = (clamped - Math.PI * 0.5) / Math.PI;
+  const planar = (-Math.sin(clamped) + 1) * 0.5;
+  const t = Math.max(0, Math.min(1, 0.65 * angular + 0.35 * planar));
+  return backU[0] + t * (backU[1] - backU[0]);
+}
+
+function averageSeamNormals(geo: THREE.BufferGeometry, pairs: Array<[number, number]>) {
+  if (pairs.length === 0) return;
+  const normAttr = geo.getAttribute('normal');
+  if (!normAttr) return;
+  const n1 = new THREE.Vector3();
+  const n2 = new THREE.Vector3();
+  for (const [i1, i2] of pairs) {
+    n1.fromBufferAttribute(normAttr, i1);
+    n2.fromBufferAttribute(normAttr, i2);
+    n1.add(n2).normalize();
+    normAttr.setXYZ(i1, n1.x, n1.y, n1.z);
+    normAttr.setXYZ(i2, n1.x, n1.y, n1.z);
+  }
+  normAttr.needsUpdate = true;
+}
+
 /**
  * Builds a smooth, anatomically asymmetric lofted mesh from horizontal cross-section rings.
  * Supports front/back curvature (bust, sternum groove, lumbar curve, glute projection),
- * vertical cloth pleats, and open-front garments (blazers, coats, trenches).
+ * vertical cloth pleats, open-front garments (blazers, coats, trenches), and clean
+ * Front (cos(theta) >= 0) / Back (cos(theta) < 0) UV hemisphere splitting with zero seam stretching.
  */
 export function createAnatomicalLoft(
   rings: LoftRing[],
   radialSegments = 48,
-  openFrontRad = 0
+  openFrontRad = 0,
+  uvRegion?: GarmentUVRegion
 ): THREE.BufferGeometry {
   const positions: number[] = [];
   const uvs: number[] = [];
   const indices: number[] = [];
 
+  const frontU: [number, number] = uvRegion?.frontU ?? [0.0, 0.5];
+  const backU: [number, number] = uvRegion?.backU ?? [0.5, 1.0];
+  const [vMin, vMax] = uvRegion?.vRange ?? [0.0, 1.0];
+
   const isClosed = openFrontRad <= 0.001;
-  // Angle theta = 0 points along +Z (front center), going around +X -> -Z -> -X -> +Z
-  const startAngle = isClosed ? 0 : openFrontRad * 0.5;
-  const arcSpan = isClosed ? Math.PI * 2 : Math.PI * 2 - openFrontRad;
-  const cols = radialSegments + 1;
+  const minY = rings.length > 0 ? rings[0].y : 0;
+  const maxY = rings.length > 0 ? rings[rings.length - 1].y : 1;
+  const ySpan = Math.max(1e-4, maxY - minY);
 
-  for (let r = 0; r < rings.length; r++) {
-    const ring = rings[r];
-    const v = rings.length > 1 ? r / (rings.length - 1) : 0;
-    const zOff = ring.zOff ?? 0;
+  // Split circumference into clean Front (cos >= 0) and Back (cos < 0) arcs so UVs never stretch across seams
+  interface AngularArc {
+    start: number;
+    end: number;
+    isFront: boolean;
+    segs: number;
+  }
 
-    for (let c = 0; c < cols; c++) {
-      const u = c / radialSegments;
-      const theta = startAngle + u * arcSpan;
-      const sinT = Math.sin(theta); // X axis (left/right)
-      const cosT = Math.cos(theta); // Z axis (+front / -back)
-
-      let x = ring.rx * sinT;
-      const rz = cosT >= 0 ? ring.rzFront : ring.rzBack;
-      let z = zOff + rz * cosT;
-
-      // Subtle anatomical bust / pectoral twin-lobe contour on front upper torso
-      if (ring.bust && cosT > 0.05) {
-        const lobe = Math.sin(theta * 2) ** 2;
-        z += ring.bust * cosT * (0.55 + 0.45 * lobe);
-      }
-      // Subtle center sternum valley
-      if (ring.sternum && cosT > 0.7) {
-        const centerFocus = Math.pow(Math.max(0, cosT), 8);
-        z -= ring.sternum * centerFocus;
-      }
-      // Subtle glute dual-contour on rear hips
-      if (ring.glute && cosT < -0.1) {
-        const backCos = -cosT;
-        const lobe = Math.sin(theta * 2) ** 2;
-        z -= ring.glute * backCos * (0.45 + 0.55 * lobe);
-      }
-      // Subtle fabric drape pleats for skirts, pleated trousers, and relaxed coats
-      if (ring.pleatFreq && ring.pleatAmp) {
-        const wave = Math.sin(theta * ring.pleatFreq) * ring.pleatAmp;
-        x += sinT * wave;
-        z += cosT * wave;
-      }
-
-      positions.push(x, ring.y, z);
-      uvs.push(u, v);
+  const arcs: AngularArc[] = [];
+  if (isClosed) {
+    const nFront = Math.max(6, Math.round(radialSegments * 0.5));
+    const nBack = Math.max(6, radialSegments - nFront);
+    arcs.push({ start: -Math.PI * 0.5, end: Math.PI * 0.5, isFront: true, segs: nFront });
+    arcs.push({ start: Math.PI * 0.5, end: Math.PI * 1.5, isFront: false, segs: nBack });
+  } else {
+    const halfOpen = openFrontRad * 0.5;
+    const totalSpan = Math.PI * 2 - openFrontRad;
+    if (halfOpen < Math.PI * 0.5 - 0.001) {
+      const rightSpan = Math.PI * 0.5 - halfOpen;
+      const backSpan = Math.PI;
+      const leftSpan = Math.PI * 0.5 - halfOpen;
+      const nRight = Math.max(3, Math.round((radialSegments * rightSpan) / totalSpan));
+      const nBack = Math.max(6, Math.round((radialSegments * backSpan) / totalSpan));
+      const nLeft = Math.max(3, radialSegments - nRight - nBack);
+      arcs.push({ start: halfOpen, end: Math.PI * 0.5, isFront: true, segs: nRight });
+      arcs.push({ start: Math.PI * 0.5, end: Math.PI * 1.5, isFront: false, segs: nBack });
+      arcs.push({ start: Math.PI * 1.5, end: Math.PI * 2 - halfOpen, isFront: true, segs: nLeft });
+    } else {
+      arcs.push({ start: halfOpen, end: Math.PI * 2 - halfOpen, isFront: false, segs: Math.max(6, radialSegments) });
     }
   }
 
-  for (let r = 0; r < rings.length - 1; r++) {
-    for (let c = 0; c < radialSegments; c++) {
-      const a = r * cols + c;
-      const b = a + 1;
-      const d = (r + 1) * cols + c;
-      const e = d + 1;
-      // Counter-clockwise outward winding: (+X) x (+Y) = +Z outward normal
-      indices.push(a, b, d);
-      indices.push(b, e, d);
+  const arcMeta: Array<{ baseVertex: number; cols: number; segs: number }> = [];
+
+  for (const arc of arcs) {
+    const baseVertex = positions.length / 3;
+    const cols = arc.segs + 1;
+    arcMeta.push({ baseVertex, cols, segs: arc.segs });
+
+    for (let r = 0; r < rings.length; r++) {
+      const ring = rings[r];
+      const vNorm = rings.length > 1 ? Math.max(0, Math.min(1, (ring.y - minY) / ySpan)) : 0;
+      const v = vMin + vNorm * (vMax - vMin);
+      const zOff = ring.zOff ?? 0;
+
+      for (let c = 0; c < cols; c++) {
+        const frac = c / arc.segs;
+        const theta = arc.start + frac * (arc.end - arc.start);
+        const sinT = Math.sin(theta); // X axis (left/right)
+        const cosT = Math.cos(theta); // Z axis (+front / -back)
+
+        let x = ring.rx * sinT;
+        const rz = cosT >= 0 ? ring.rzFront : ring.rzBack;
+        let z = zOff + rz * cosT;
+
+        // Subtle anatomical bust / pectoral twin-lobe contour on front upper torso
+        if (ring.bust && cosT > 0.05) {
+          const lobe = Math.sin(theta * 2) ** 2;
+          z += ring.bust * cosT * (0.55 + 0.45 * lobe);
+        }
+        // Subtle center sternum valley
+        if (ring.sternum && cosT > 0.7) {
+          const centerFocus = Math.pow(Math.max(0, cosT), 8);
+          z -= ring.sternum * centerFocus;
+        }
+        // Subtle glute dual-contour on rear hips
+        if (ring.glute && cosT < -0.1) {
+          const backCos = -cosT;
+          const lobe = Math.sin(theta * 2) ** 2;
+          z -= ring.glute * backCos * (0.45 + 0.55 * lobe);
+        }
+        // Subtle fabric drape pleats for skirts, pleated trousers, and relaxed coats
+        if (ring.pleatFreq && ring.pleatAmp) {
+          const wave = Math.sin(theta * ring.pleatFreq) * ring.pleatAmp;
+          x += sinT * wave;
+          z += cosT * wave;
+        }
+
+        const u = computeAtlasU(theta, arc.isFront, frontU, backU);
+        positions.push(x, ring.y, z);
+        uvs.push(u, v);
+      }
+    }
+
+    for (let r = 0; r < rings.length - 1; r++) {
+      for (let c = 0; c < arc.segs; c++) {
+        const a = baseVertex + r * cols + c;
+        const b = a + 1;
+        const d = baseVertex + (r + 1) * cols + c;
+        const e = d + 1;
+        // Counter-clockwise outward winding: (+X) x (+Y) = +Z outward normal
+        indices.push(a, b, d);
+        indices.push(b, e, d);
+      }
     }
   }
 
@@ -93,14 +197,32 @@ export function createAnatomicalLoft(
   geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
   geo.setIndex(indices);
   geo.computeVertexNormals();
+
+  // Weld shading normals smoothly across UV hemisphere side seams
+  const seamPairs: Array<[number, number]> = [];
+  for (let aIdx = 0; aIdx < arcMeta.length - 1; aIdx++) {
+    const cur = arcMeta[aIdx];
+    const nxt = arcMeta[aIdx + 1];
+    for (let r = 0; r < rings.length; r++) {
+      seamPairs.push([cur.baseVertex + r * cur.cols + cur.segs, nxt.baseVertex + r * nxt.cols]);
+    }
+  }
+  if (isClosed && arcMeta.length >= 2) {
+    const first = arcMeta[0];
+    const last = arcMeta[arcMeta.length - 1];
+    for (let r = 0; r < rings.length; r++) {
+      seamPairs.push([last.baseVertex + r * last.cols + last.segs, first.baseVertex + r * first.cols]);
+    }
+  }
+  averageSeamNormals(geo, seamPairs);
+
   return geo;
 }
 
 /**
- * Sweeps a smooth variable-radius tube along a 3D CatmullRomCurve3.
- * Used for both realistic anatomical limbs (deltoid -> bicep -> elbow -> forearm -> wrist;
- * hip -> quad -> knee -> calf -> ankle) and curved sleeves / trouser legs so joints have
- * zero cylinder seams and perfect skeletal alignment.
+ * Sweeps a smooth variable-radius tube along a 3D CatmullRomCurve3 using a world-front-locked
+ * frame so front (cos(theta) >= 0) and back (cos(theta) < 0) always map cleanly to the garment's
+ * Front and Back UV texture regions without Frenet twist or seam stretching.
  */
 export function createVariableTube(
   curve: THREE.CatmullRomCurve3,
@@ -109,71 +231,117 @@ export function createVariableTube(
   radialSegments = 24,
   tStart = 0,
   tEnd = 1,
-  capEnds = false
+  capEnds = false,
+  uvRegion?: GarmentUVRegion
 ): THREE.BufferGeometry {
-  const frames = curve.computeFrenetFrames(tubularSegments, false);
   const positions: number[] = [];
   const uvs: number[] = [];
   const indices: number[] = [];
 
-  const cols = radialSegments + 1;
-  const pt = new THREE.Vector3();
-  const normal = new THREE.Vector3();
-  const binormal = new THREE.Vector3();
+  const frontU: [number, number] = uvRegion?.frontU ?? [0.0, 0.5];
+  const backU: [number, number] = uvRegion?.backU ?? [0.5, 1.0];
+  const [vMin, vMax] = uvRegion?.vRange ?? [0.0, 1.0];
+
+  const nFront = Math.max(4, Math.round(radialSegments * 0.5));
+  const nBack = Math.max(4, radialSegments - nFront);
+  const arcs = [
+    { start: -Math.PI * 0.5, end: Math.PI * 0.5, isFront: true, segs: nFront },
+    { start: Math.PI * 0.5, end: Math.PI * 1.5, isFront: false, segs: nBack },
+  ];
+
+  // Precompute curve points & world-front-aligned orthonormal bases (forward = +Z, right = +X)
+  const worldZ = new THREE.Vector3(0, 0, 1);
+  const worldY = new THREE.Vector3(0, 1, 0);
+  const samplePts: THREE.Vector3[] = [];
+  const sampleTs: number[] = [];
+  const sampleRights: THREE.Vector3[] = [];
+  const sampleForwards: THREE.Vector3[] = [];
 
   for (let i = 0; i <= tubularSegments; i++) {
     const frac = i / tubularSegments;
-    const t = tStart + frac * (tEnd - tStart);
-    curve.getPointAt(Math.max(0, Math.min(1, t)), pt);
+    const t = Math.max(0, Math.min(1, tStart + frac * (tEnd - tStart)));
+    const pt = curve.getPointAt(t);
+    const tangent = curve.getTangentAt(t).normalize();
 
-    const frameIdx = Math.min(tubularSegments, Math.round(t * tubularSegments));
-    normal.copy(frames.normals[frameIdx]);
-    binormal.copy(frames.binormals[frameIdx]);
+    // Project +Z perpendicular to tangent so cos(theta) >= 0 always faces front (+Z)
+    const ref = Math.abs(tangent.dot(worldZ)) < 0.94 ? worldZ : worldY;
+    const forward = ref.clone().addScaledVector(tangent, -ref.dot(tangent)).normalize();
+    const right = new THREE.Vector3().crossVectors(forward, tangent).normalize();
 
-    for (let j = 0; j <= radialSegments; j++) {
-      const u = j / radialSegments;
-      const theta = u * Math.PI * 2;
-      const r = radiusAtT(t, theta);
-      const cosT = Math.cos(theta);
-      const sinT = Math.sin(theta);
-
-      const vx = pt.x + r * (cosT * normal.x + sinT * binormal.x);
-      const vy = pt.y + r * (cosT * normal.y + sinT * binormal.y);
-      const vz = pt.z + r * (cosT * normal.z + sinT * binormal.z);
-
-      positions.push(vx, vy, vz);
-      uvs.push(u, frac);
-    }
+    samplePts.push(pt);
+    sampleTs.push(t);
+    sampleRights.push(right);
+    sampleForwards.push(forward);
   }
 
-  for (let i = 0; i < tubularSegments; i++) {
-    for (let j = 0; j < radialSegments; j++) {
-      const a = i * cols + j;
-      const b = a + 1;
-      const d = (i + 1) * cols + j;
-      const e = d + 1;
-      indices.push(a, b, d);
-      indices.push(b, e, d);
+  const rows = tubularSegments + 1;
+  const arcMeta: Array<{ baseVertex: number; cols: number; segs: number }> = [];
+
+  for (const arc of arcs) {
+    const baseVertex = positions.length / 3;
+    const cols = arc.segs + 1;
+    arcMeta.push({ baseVertex, cols, segs: arc.segs });
+
+    for (let i = 0; i <= tubularSegments; i++) {
+      const frac = i / tubularSegments;
+      const t = sampleTs[i];
+      // t=tStart is top of sleeve/leg (vMax), t=tEnd is bottom hem/cuff (vMin)
+      const v = vMax - frac * (vMax - vMin);
+      const pt = samplePts[i];
+      const right = sampleRights[i];
+      const forward = sampleForwards[i];
+
+      for (let j = 0; j <= arc.segs; j++) {
+        const theta = arc.start + (j / arc.segs) * (arc.end - arc.start);
+        const r = radiusAtT(t, theta);
+        const sinT = Math.sin(theta);
+        const cosT = Math.cos(theta);
+
+        const vx = pt.x + r * (sinT * right.x + cosT * forward.x);
+        const vy = pt.y + r * (sinT * right.y + cosT * forward.y);
+        const vz = pt.z + r * (sinT * right.z + cosT * forward.z);
+
+        const u = computeAtlasU(theta, arc.isFront, frontU, backU);
+        positions.push(vx, vy, vz);
+        uvs.push(u, v);
+      }
+    }
+
+    for (let i = 0; i < tubularSegments; i++) {
+      for (let j = 0; j < arc.segs; j++) {
+        const a = baseVertex + i * cols + j;
+        const b = a + 1;
+        const d = baseVertex + (i + 1) * cols + j;
+        const e = d + 1;
+        // Outward winding: (d - a) x (b - a) = (+T) x (+dtheta) = +outward normal
+        indices.push(a, d, b);
+        indices.push(b, d, e);
+      }
     }
   }
 
   if (capEnds) {
-    // End cap centers
-    const startPt = curve.getPointAt(Math.max(0, Math.min(1, tStart)));
-    const endPt = curve.getPointAt(Math.max(0, Math.min(1, tEnd)));
+    const startPt = samplePts[0];
+    const endPt = samplePts[tubularSegments];
     const startCenterIdx = positions.length / 3;
     positions.push(startPt.x, startPt.y, startPt.z);
-    uvs.push(0.5, 0);
-    for (let j = 0; j < radialSegments; j++) {
-      indices.push(startCenterIdx, j + 1, j);
+    uvs.push((frontU[0] + frontU[1]) * 0.5, vMax);
+
+    for (const meta of arcMeta) {
+      for (let j = 0; j < meta.segs; j++) {
+        indices.push(startCenterIdx, meta.baseVertex + j, meta.baseVertex + j + 1);
+      }
     }
 
     const endCenterIdx = positions.length / 3;
     positions.push(endPt.x, endPt.y, endPt.z);
-    uvs.push(0.5, 1);
-    const lastRow = tubularSegments * cols;
-    for (let j = 0; j < radialSegments; j++) {
-      indices.push(endCenterIdx, lastRow + j, lastRow + j + 1);
+    uvs.push((frontU[0] + frontU[1]) * 0.5, vMin);
+
+    for (const meta of arcMeta) {
+      const lastRow = meta.baseVertex + tubularSegments * meta.cols;
+      for (let j = 0; j < meta.segs; j++) {
+        indices.push(endCenterIdx, lastRow + j + 1, lastRow + j);
+      }
     }
   }
 
@@ -182,6 +350,17 @@ export function createVariableTube(
   geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
   geo.setIndex(indices);
   geo.computeVertexNormals();
+
+  // Weld shading normals cleanly across Front/Back tube side seams
+  const seamPairs: Array<[number, number]> = [];
+  const frontMeta = arcMeta[0];
+  const backMeta = arcMeta[1];
+  for (let i = 0; i < rows; i++) {
+    seamPairs.push([frontMeta.baseVertex + i * frontMeta.cols + frontMeta.segs, backMeta.baseVertex + i * backMeta.cols]);
+    seamPairs.push([backMeta.baseVertex + i * backMeta.cols + backMeta.segs, frontMeta.baseVertex + i * frontMeta.cols]);
+  }
+  averageSeamNormals(geo, seamPairs);
+
   return geo;
 }
 
@@ -369,6 +548,7 @@ export function getFabricBumpTexture(kind: 'wool' | 'knit' | 'denim' | 'cotton' 
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
   tex.repeat.set(kind === 'knit' ? 7 : 5, kind === 'knit' ? 4 : 5);
+  tex.userData = { ...(tex.userData || {}), sharedCached: true };
   textureCache[kind] = tex;
   return tex;
 }

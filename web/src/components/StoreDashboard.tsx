@@ -1,8 +1,26 @@
 'use client';
 
 import React, { useState } from 'react';
+import { Box, Layers, Sparkles } from 'lucide-react';
 import { COLOR_PALETTE, createGarmentSVG } from '@/lib/svg-studio';
-import type { ClothingItem, GarmentCategory, GarmentSilhouette, GarmentVibe, PartnerStore } from '@/lib/types';
+import {
+  clientStudioCutout,
+  createSampleFrontBackPhotos,
+  downscaleImageDataUrl,
+  isRealGarmentImage,
+  prepareGarmentTexturesAuto,
+} from '@/lib/garment-textures';
+import { reconstructGarment3dAuto } from '@/lib/local-glb-builder';
+import GarmentTurntable3D, { GarmentTurntableModal } from './GarmentTurntable3D';
+import type {
+  ClothingItem,
+  GarmentCategory,
+  GarmentSilhouette,
+  GarmentVibe,
+  PartnerStore,
+  SegmentResponse,
+  TexturePrepResponse,
+} from '@/lib/types';
 
 interface StoreDashboardProps {
   stores: PartnerStore[];
@@ -26,12 +44,23 @@ export default function StoreDashboard({
   const [catFilter, setCatFilter] = useState('all');
   const [stockFilter, setStockFilter] = useState('all');
   const [sizeModalItem, setSizeModalItem] = useState<ClothingItem | null>(null);
+  const [turntableItem, setTurntableItem] = useState<ClothingItem | null>(null);
   const [addOpen, setAddOpen] = useState(false);
 
-  // Add product form state
-  const [prodImg, setProdImg] = useState<string | null>(null);
+  // Add product form state (multi-view real photos + UV texture/bump + optional 1:1 .GLB)
+  const [prodFrontImg, setProdFrontImg] = useState<string | null>(null);
+  const [prodBackImg, setProdBackImg] = useState<string | null>(null);
+  const [prodSideImg, setProdSideImg] = useState<string | null>(null);
+  const [prodTexturePrep, setProdTexturePrep] = useState<TexturePrepResponse | null>(null);
+  const [prodModel3dUrl, setProdModel3dUrl] = useState<string | null>(null);
+  const [prodReconNote, setProdReconNote] = useState<string | null>(null);
+  const [prodSegMeta, setProdSegMeta] = useState<SegmentResponse | null>(null);
+  const [prodProcessing, setProdProcessing] = useState(false);
+  const [prodReconstructing, setProdReconstructing] = useState(false);
+
   const [name, setName] = useState('');
   const [category, setCategory] = useState<GarmentCategory>('outerwear');
+  const [garmentType, setGarmentType] = useState<string>('blazer');
   const [color, setColor] = useState('black');
   const [vibe, setVibe] = useState<GarmentVibe>('minimalist');
   const [silhouette, setSilhouette] = useState<GarmentSilhouette>('tailored');
@@ -61,6 +90,165 @@ export default function StoreDashboard({
     if (q && !`${i.id} ${i.name} ${i.color} ${i.vibe}`.toLowerCase().includes(q)) return false;
     return true;
   });
+
+  const resetAddModal = () => {
+    setName('');
+    setProdFrontImg(null);
+    setProdBackImg(null);
+    setProdSideImg(null);
+    setProdTexturePrep(null);
+    setProdModel3dUrl(null);
+    setProdReconNote(null);
+    setProdSegMeta(null);
+  };
+
+  const readFileAsDataUrl = (file: File): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = ev => resolve(String(ev.target?.result || ''));
+      r.onerror = err => reject(err);
+      r.readAsDataURL(file);
+    });
+
+  const segmentProductAngle = async (rawUrl: string, hint = '') => {
+    const downscaled = await downscaleImageDataUrl(rawUrl, 1024, false);
+    const local = await clientStudioCutout(downscaled, 42, hint);
+    let cutout = local.cutoutUrl;
+    let seg: SegmentResponse | null = null;
+    try {
+      const res = await fetch('/api/ai/segment', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          imageDataUrl: downscaled,
+          tolerance: 42,
+          hintName: hint,
+          clientAnalysis: local.analysis,
+        }),
+      });
+      if (res.ok) {
+        seg = (await res.json()) as SegmentResponse;
+        if (seg.cutoutImage && seg.cutoutImage.startsWith('data:image/') && seg.engine.includes('FastAPI')) {
+          cutout = seg.cutoutImage;
+        }
+      }
+    } catch {
+      // Keep local studio cutout & real pixel classification
+    }
+    if (!seg) {
+      seg = {
+        engine: 'Local Clothe-AI Pixel Vision',
+        cutoutImage: cutout,
+        ...local.analysis,
+        stages: [],
+      };
+    }
+    return { cutout, seg, dominantHex: seg.dominantHex || local.dominantHex };
+  };
+
+  const handleProductPhoto = async (angle: 'front' | 'back' | 'side', e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (angle === 'front' && !name) {
+      setName(file.name.replace(/\.[^.]+$/, '').replace(/[-_]/g, ' '));
+    }
+    setProdProcessing(true);
+    try {
+      const raw = await readFileAsDataUrl(file);
+      const { cutout, seg, dominantHex } = await segmentProductAngle(raw, name || file.name);
+      if (angle === 'front') {
+        setProdFrontImg(cutout);
+        if (seg) {
+          setProdSegMeta({ ...seg, dominantHex });
+          setCategory(seg.suggestedCategory);
+          setGarmentType(seg.suggestedGarmentType);
+          if (COLOR_PALETTE[seg.suggestedColor]) setColor(seg.suggestedColor);
+          setSilhouette(seg.suggestedSilhouette);
+        }
+        const prep = await prepareGarmentTexturesAuto(cutout, prodBackImg);
+        setProdTexturePrep(prep);
+      } else if (angle === 'back') {
+        setProdBackImg(cutout);
+        if (prodFrontImg) {
+          const prep = await prepareGarmentTexturesAuto(prodFrontImg, cutout);
+          setProdTexturePrep(prep);
+        }
+      } else {
+        setProdSideImg(cutout);
+      }
+    } finally {
+      setProdProcessing(false);
+    }
+  };
+
+  const handleStoreSamplePhotos = async () => {
+    const { front, back } = createSampleFrontBackPhotos();
+    setProdProcessing(true);
+    try {
+      if (!name) setName('Editorial Vermilion Wool Blazer');
+      const [fRes, bRes] = await Promise.all([
+        segmentProductAngle(front, 'Editorial Vermilion Wool Blazer'),
+        segmentProductAngle(back, 'Editorial Vermilion Wool Blazer'),
+      ]);
+      setProdFrontImg(fRes.cutout);
+      setProdBackImg(bRes.cutout);
+      if (fRes.seg) {
+        setProdSegMeta({ ...fRes.seg, dominantHex: fRes.dominantHex });
+        setCategory(fRes.seg.suggestedCategory);
+        setGarmentType(fRes.seg.suggestedGarmentType);
+        if (COLOR_PALETTE[fRes.seg.suggestedColor]) setColor(fRes.seg.suggestedColor);
+        setSilhouette(fRes.seg.suggestedSilhouette);
+      }
+      const prep = await prepareGarmentTexturesAuto(fRes.cutout, bRes.cutout);
+      setProdTexturePrep(prep);
+      onToast('Loaded Front + Back sample product cutouts & UV/Bump maps!', 'success');
+    } finally {
+      setProdProcessing(false);
+    }
+  };
+
+  const handleStoreGlbUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const form = new FormData();
+    form.append('file', file);
+    form.append('itemId', `${store.id}-${name || 'sku'}`);
+    const res = await fetch('/api/models', { method: 'POST', body: form });
+    if (res.ok) {
+      const out = await res.json();
+      setProdModel3dUrl(out.model3dUrl);
+      setProdReconNote(`Attached 1:1 .GLB (${file.name}).`);
+      onToast('1:1 .GLB attached to new product!', 'success');
+    } else {
+      const err = await res.json().catch(() => ({ error: 'GLB upload failed' }));
+      onToast(err.error || 'Could not upload .glb file.', 'danger');
+    }
+  };
+
+  const handleStoreReconstruct3d = async () => {
+    if (!prodFrontImg || prodReconstructing) return;
+    setProdReconstructing(true);
+    setProdReconNote('Generating 1:1 3D .GLB mesh...');
+    try {
+      const data = await reconstructGarment3dAuto({
+        frontImage: prodFrontImg,
+        backImage: prodBackImg || undefined,
+        sideImage: prodSideImg || undefined,
+        category,
+        garmentType: prodSegMeta?.suggestedGarmentType || garmentType,
+        itemId: `${store.id}-${name || 'sku'}`,
+      });
+      setProdReconNote(data.message);
+      if (data.available && data.model3dUrl) {
+        setProdModel3dUrl(data.model3dUrl);
+        onToast('1:1 3D .GLB generated for product turntable!', 'success');
+      } else {
+        onToast(data.message, 'dark');
+      }
+    } finally {
+      setProdReconstructing(false);
+    }
+  };
 
   const handleToggleBoost = async (item: ClothingItem) => {
     await fetch('/api/items', {
@@ -93,6 +281,7 @@ export default function StoreDashboard({
         storeName: store.name,
         name,
         category,
+        garmentType: prodSegMeta?.suggestedGarmentType || garmentType,
         color,
         vibe,
         silhouette,
@@ -100,15 +289,31 @@ export default function StoreDashboard({
         stock,
         stretchPct,
         sizeChart: chart,
-        image: prodImg || undefined,
+        image: prodFrontImg || undefined,
+        backImage: prodBackImg || undefined,
+        sideImage: prodSideImg || undefined,
+        textureAtlasUrl: prodTexturePrep?.textureAtlasUrl || undefined,
+        bumpMapUrl: prodTexturePrep?.bumpMapUrl || undefined,
+        fabricSwatchUrl: prodTexturePrep?.fabricSwatchUrl || undefined,
+        textureAtlasVersion: prodTexturePrep?.atlasVersion || 3,
+        model3dUrl: prodModel3dUrl || undefined,
+        aiTagMeta: prodSegMeta
+          ? {
+              deepFashionClass: prodSegMeta.deepFashionClass,
+              confidence: prodSegMeta.confidence,
+              dominantHex: prodTexturePrep?.dominantHex || prodSegMeta.dominantHex,
+            }
+          : prodTexturePrep?.dominantHex
+            ? { deepFashionClass: garmentType, confidence: 0.9, dominantHex: prodTexturePrep.dominantHex }
+            : undefined,
       }),
     });
     if (res.ok) {
+      const publishedName = name;
       setAddOpen(false);
-      setName('');
-      setProdImg(null);
+      resetAddModal();
       await onRefresh();
-      onToast(`Published "${name}" to ${store.name} inventory & live Marketplace!`, 'success');
+      onToast(`Published "${publishedName}" to ${store.name} inventory & live 3D Marketplace!`, 'success');
     }
   };
 
@@ -200,13 +405,29 @@ export default function StoreDashboard({
           <tbody className="divide-y divide-hairline text-xs">
             {filtered.map(item => {
               const isSpike = item.predictedReturnRate >= 20;
+              const hasRealPhoto = isRealGarmentImage(item.image);
+              const hasBack = Boolean(item.backImage && isRealGarmentImage(item.backImage));
               return (
                 <tr key={item.id} className={isSpike ? 'bg-crimson/[0.03]' : 'hover:bg-chalk/70'}>
                   <td className="p-3.5">
                     <div className="flex items-center gap-3">
                       <img src={item.image} alt="" className="w-14 h-14 bg-chalk border border-hairline p-1.5 object-contain shrink-0" />
                       <div>
-                        <div className="font-mono text-[10px] text-neutral-500">{item.id} {item.boosted && <span className="text-vermilion font-bold ml-1">★ BOOSTED</span>}</div>
+                        <div className="font-mono text-[10px] text-neutral-500 flex flex-wrap items-center gap-1">
+                          <span>{item.id}</span>
+                          {item.boosted && <span className="text-vermilion font-bold">★ BOOSTED</span>}
+                          {hasRealPhoto && <span className="px-1 bg-jade/15 text-jade font-bold text-[8px]">REAL UV</span>}
+                          {hasBack && <span className="px-1 bg-obsidian/10 text-obsidian font-bold text-[8px]">F+B</span>}
+                          {item.model3dUrl && (
+                            <button
+                              type="button"
+                              onClick={() => setTurntableItem(item)}
+                              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 bg-obsidian text-white hover:bg-vermilion font-bold text-[8px] uppercase"
+                            >
+                              <Box className="w-2.5 h-2.5" /> 3D .GLB
+                            </button>
+                          )}
+                        </div>
                         <div className="font-semibold text-sm">{item.name}</div>
                         <div className="text-[11px] text-neutral-500 capitalize">{item.category} • {item.color} • {item.vibe}</div>
                       </div>
@@ -260,6 +481,9 @@ export default function StoreDashboard({
         </table>
       </div>
 
+      {/* 3D .GLB TURNTABLE MODAL FOR STORE PRODUCTS */}
+      <GarmentTurntableModal item={turntableItem} onClose={() => setTurntableItem(null)} />
+
       {/* SIZE CHART INSPECTOR MODAL */}
       {sizeModalItem && (
         <div className="fixed inset-0 z-50 bg-black/65 flex items-center justify-center p-4">
@@ -292,33 +516,130 @@ export default function StoreDashboard({
         </div>
       )}
 
-      {/* ADD PRODUCT MODAL */}
+      {/* ADD PRODUCT MODAL (Multi-View Front+Back SOD Cutout + UV/Bump Prep + Optional .GLB) */}
       {addOpen && (
         <div className="fixed inset-0 z-50 bg-black/65 flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-white border-2 border-obsidian max-w-2xl w-full p-6 max-h-[92vh] overflow-y-auto space-y-4">
+          <div className="bg-white border-2 border-obsidian max-w-3xl w-full p-6 max-h-[92vh] overflow-y-auto space-y-4">
             <div className="flex justify-between pb-3 border-b border-obsidian">
-              <h2 className="font-editorial text-3xl font-bold">Add Official Product ({store.name})</h2>
-              <button type="button" onClick={() => setAddOpen(false)} className="text-2xl">&times;</button>
-            </div>
-            <form onSubmit={handleAddProduct} className="space-y-4">
-              <div className="flex items-center gap-4 p-3 bg-chalk border border-hairline">
-                <img src={prodImg || createGarmentSVG('blazer', color, silhouette)} alt="" className="w-16 h-16 bg-white p-1 border border-hairline object-contain" />
-                <label className="font-mono text-xs uppercase px-3 py-1.5 bg-obsidian text-white hover:bg-vermilion cursor-pointer">
-                  Upload Product Photo
-                  <input
-                    type="file"
-                    accept="image/*"
-                    className="hidden"
-                    onChange={e => {
-                      const f = e.target.files?.[0];
-                      if (!f) return;
-                      const r = new FileReader();
-                      r.onload = ev => setProdImg(String(ev.target?.result || ''));
-                      r.readAsDataURL(f);
-                    }}
-                  />
-                </label>
+              <div>
+                <div className="font-mono text-[10px] uppercase tracking-[0.2em] text-vermilion font-bold">
+                  PARTNER CATALOG • MULTI-VIEW 3D GARMENT DIGITIZATION
+                </div>
+                <h2 className="font-editorial text-3xl font-bold">Add Official Product ({store.name})</h2>
               </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setAddOpen(false);
+                  resetAddModal();
+                }}
+                className="text-2xl"
+              >
+                &times;
+              </button>
+            </div>
+
+            <form onSubmit={handleAddProduct} className="space-y-4">
+              {/* Multi-View Product Photo Upload + UV Baking */}
+              <div className="p-3.5 bg-chalk border border-obsidian/20 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label className="font-mono text-xs uppercase px-3 py-1.5 bg-obsidian text-white hover:bg-vermilion cursor-pointer font-bold">
+                      1. Front Photo *
+                      <input type="file" accept="image/*" className="hidden" onChange={e => handleProductPhoto('front', e)} />
+                    </label>
+                    <label className="font-mono text-xs uppercase px-3 py-1.5 border border-obsidian bg-white hover:bg-obsidian hover:text-white cursor-pointer">
+                      2. Back Photo (Rec.)
+                      <input type="file" accept="image/*" className="hidden" onChange={e => handleProductPhoto('back', e)} />
+                    </label>
+                    <label className="font-mono text-[11px] uppercase px-2.5 py-1.5 border border-obsidian/40 bg-white hover:border-obsidian cursor-pointer">
+                      3. Side (Opt.)
+                      <input type="file" accept="image/*" className="hidden" onChange={e => handleProductPhoto('side', e)} />
+                    </label>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleStoreSamplePhotos}
+                    className="inline-flex items-center gap-1 font-mono text-[10px] uppercase px-2.5 py-1.5 border border-obsidian bg-white hover:bg-obsidian hover:text-white"
+                  >
+                    <Sparkles className="w-3 h-3 text-vermilion" /> Load Sample Front+Back
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-3 gap-2.5">
+                  <div>
+                    <div className="font-mono text-[9px] uppercase text-neutral-600 mb-1">
+                      {prodProcessing ? 'Segmenting...' : prodFrontImg ? '✓ Front Cutout' : 'Front Preview'}
+                    </div>
+                    <div className="h-28 cutout-checker border border-obsidian/30 flex items-center justify-center p-1.5">
+                      <img
+                        src={prodFrontImg || createGarmentSVG(garmentType, color, silhouette)}
+                        alt="Front"
+                        className="max-h-24 object-contain"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <div className="font-mono text-[9px] uppercase text-neutral-600 mb-1">
+                      {prodBackImg ? '✓ Back Cutout' : 'Back (Optional)'}
+                    </div>
+                    <div className="h-28 cutout-checker border border-dashed border-obsidian/30 flex items-center justify-center p-1.5">
+                      {prodBackImg ? (
+                        <img src={prodBackImg} alt="Back" className="max-h-24 object-contain" />
+                      ) : (
+                        <span className="font-mono text-[9px] text-neutral-400 text-center px-1">Auto-mirrored back if omitted</span>
+                      )}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="font-mono text-[9px] uppercase text-neutral-600 mb-1 flex items-center gap-1">
+                      <Layers className="w-2.5 h-2.5 text-vermilion" /> UV Atlas + Bump
+                    </div>
+                    <div className="h-28 bg-white border border-hairline p-1 flex flex-col justify-between gap-1">
+                      {prodTexturePrep ? (
+                        <>
+                          <img src={prodTexturePrep.textureAtlasUrl} alt="UV Atlas" className="h-12 w-full object-cover border border-hairline" />
+                          <img src={prodTexturePrep.bumpMapUrl} alt="Bump Map" className="h-12 w-full object-cover border border-hairline" />
+                        </>
+                      ) : (
+                        <span className="m-auto font-mono text-[9px] text-neutral-400 text-center">Baked automatically on photo upload</span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Free Local 1:1 .GLB Mesh + Live Preview */}
+                <div className="bg-white border border-obsidian/15 p-2 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-mono text-[10px]">
+                      <span className="font-bold uppercase text-obsidian">1:1 3D .GLB: </span>
+                      <span className="text-neutral-500">
+                        {prodReconNote || 'Generates a real textured .GLB immediately (no GPU needed) for 3D Turntable or rigid anchoring.'}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={!prodFrontImg || prodReconstructing}
+                        onClick={handleStoreReconstruct3d}
+                        className="font-mono text-[10px] uppercase px-2.5 py-1 bg-vermilion text-white hover:bg-obsidian font-bold disabled:opacity-40"
+                      >
+                        {prodReconstructing ? 'Building 3D...' : prodModel3dUrl ? 'Rebuild .GLB' : 'Generate Free .GLB'}
+                      </button>
+                      <label className="font-mono text-[10px] uppercase px-2.5 py-1 border border-obsidian bg-white hover:bg-obsidian hover:text-white cursor-pointer">
+                        {prodModel3dUrl ? 'Replace .GLB' : 'Attach .GLB'}
+                        <input type="file" accept=".glb" className="hidden" onChange={handleStoreGlbUpload} />
+                      </label>
+                    </div>
+                  </div>
+                  {prodModel3dUrl && (
+                    <div className="border border-obsidian/30 overflow-hidden">
+                      <GarmentTurntable3D model3dUrl={prodModel3dUrl} itemName={name || 'Product 3D Preview'} compact />
+                    </div>
+                  )}
+                </div>
+              </div>
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block font-mono text-[10px] uppercase mb-1">Product Name *</label>
@@ -363,6 +684,7 @@ export default function StoreDashboard({
                   </div>
                 </div>
               </div>
+
               <div className="border border-hairline p-3 bg-chalk">
                 <div className="font-mono text-[10px] uppercase font-bold mb-2">Size Chart (cm)</div>
                 <div className="grid grid-cols-4 gap-2 font-mono text-[10px]">
@@ -377,9 +699,21 @@ export default function StoreDashboard({
                   ))}
                 </div>
               </div>
+
               <div className="flex justify-end gap-2">
-                <button type="button" onClick={() => setAddOpen(false)} className="font-mono text-xs uppercase px-4 py-2 border border-obsidian">Cancel</button>
-                <button type="submit" className="font-mono text-xs uppercase px-6 py-2 bg-obsidian text-white hover:bg-vermilion font-bold">Publish Product</button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAddOpen(false);
+                    resetAddModal();
+                  }}
+                  className="font-mono text-xs uppercase px-4 py-2 border border-obsidian"
+                >
+                  Cancel
+                </button>
+                <button type="submit" disabled={prodProcessing} className="font-mono text-xs uppercase px-6 py-2 bg-obsidian text-white hover:bg-vermilion font-bold disabled:opacity-50">
+                  Publish Product
+                </button>
               </div>
             </form>
           </div>

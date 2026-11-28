@@ -18,9 +18,11 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import Mannequin3D from './Mannequin3D';
+import { GarmentTurntableModal } from './GarmentTurntable3D';
 import InsightsPanel from './InsightsPanel';
 import PresetsShelf from './PresetsShelf';
 import FlatlayConnectorLayer, { type DraftWireState } from './FlatlayConnectorLayer';
+import { isRealGarmentImage } from '@/lib/garment-textures';
 import { COLOR_PALETTE } from '@/lib/svg-studio';
 import {
   computeStylingGraphSummary,
@@ -191,6 +193,7 @@ export default function CanvasStudio({
   const [vibeFilter, setVibeFilter] = useState('all');
   const [search, setSearch] = useState('');
   const [mobileCatalogOpen, setMobileCatalogOpen] = useState(false);
+  const [turntableItem, setTurntableItem] = useState<ClothingItem | null>(null);
 
   // Drag-and-drop & Flexible 2D Artboard (Zoom / Pan / Expand / Chain Connectors) state
   const ARTBOARD_W = 1400;
@@ -875,8 +878,28 @@ export default function CanvasStudio({
                         </span>
                         {item.boosted && item.source === 'brand' && <span className="text-vermilion font-bold shrink-0">★</span>}
                       </div>
-                      <div className="my-2 h-[84px] shrink-0 flex items-center justify-center bg-chalk/70 p-1.5">
+                      <div className="my-2 h-[84px] shrink-0 flex items-center justify-center bg-chalk/70 p-1.5 relative">
                         <img src={item.image} alt={item.name} className="max-h-[70px] max-w-full object-contain garment-cutout-shadow pointer-events-none" />
+                        {(isRealGarmentImage(item.image) || item.model3dUrl) && (
+                          <div className="absolute top-1 right-1 flex items-center gap-0.5">
+                            {isRealGarmentImage(item.image) && (
+                              <span className="px-1 py-0.5 bg-jade/90 text-white font-mono text-[7px] font-bold uppercase">UV</span>
+                            )}
+                            {item.model3dUrl && (
+                              <button
+                                type="button"
+                                onClick={e => {
+                                  e.stopPropagation();
+                                  setTurntableItem(item);
+                                }}
+                                title="Inspect 1:1 .GLB on 3D Turntable"
+                                className="px-1 py-0.5 bg-obsidian hover:bg-vermilion text-white font-mono text-[7px] font-bold uppercase transition-colors"
+                              >
+                                3D
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </div>
                       <div className="flex-1 min-h-0 flex flex-col justify-between">
                         <div>
@@ -1799,6 +1822,9 @@ export default function CanvasStudio({
           )}
         </aside>
       </div>
+
+      {/* 1:1 .GLB 3D Turntable Modal for Marketplace / Pre-Loved / Wardrobe Catalog items */}
+      <GarmentTurntableModal item={turntableItem} onClose={() => setTurntableItem(null)} />
     </div>
   );
 }

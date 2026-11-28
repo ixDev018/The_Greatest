@@ -5,8 +5,10 @@ python-multipart>=0.0.20
 pillow>=11.0.0
 numpy>=2.0.0
 httpx>=0.28.0
-# Optional GPU / Production AI models (uncomment when deploying with GPU):
+# Optional free local open-source AI models (uncomment as needed):
 # rembg>=2.0.60
+# trimesh>=4.5.0
+# gradio_client>=1.5.0
 # torch>=2.5.0
 # transformers>=4.49.0
 # diffusers>=0.32.0

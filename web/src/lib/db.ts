@@ -542,6 +542,9 @@ export function upsertItem(item: ClothingItem, prepend = false): void {
   }
   db.prepare('INSERT OR REPLACE INTO items (id, created_order, json) VALUES (?, ?, ?)').run(item.id, order, JSON.stringify(item));
 }
+export function deleteItemById(id: string): void {
+  getDb().prepare('DELETE FROM items WHERE id = ?').run(id);
+}
 export function deleteUserWardrobeItems(userId: string): void {
   const items = getAllItems();
   const del = getDb().prepare('DELETE FROM items WHERE id = ?');

@@ -1,4 +1,10 @@
-import type { SegmentResponse, StylingConnection, VtonResponse } from './types';
+import type {
+  Reconstruct3DResponse,
+  SegmentResponse,
+  StylingConnection,
+  TexturePrepResponse,
+  VtonResponse,
+} from './types';
 
 export function getMlServiceUrl(): string {
   return (process.env.ML_SERVICE_URL || 'http://127.0.0.1:8000').replace(/\/+$/, '');
@@ -38,6 +44,58 @@ export async function callMlSegment(payload: {
     });
     clearTimeout(timer);
     if (res.ok) return (await res.json()) as SegmentResponse;
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export async function callMlTexturePrep(payload: {
+  frontImage: string;
+  backImage?: string | null;
+  maxSize?: number;
+  preferWebp?: boolean;
+}): Promise<TexturePrepResponse | null> {
+  const url = getMlServiceUrl();
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+    const res = await fetch(`${url}/ml/texture-prep`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    if (res.ok) return (await res.json()) as TexturePrepResponse;
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export async function callMlReconstruct3d(payload: {
+  frontImage: string;
+  backImage?: string | null;
+  sideImage?: string | null;
+  category?: string;
+  garmentType?: string;
+  itemId?: string;
+  maxTriangles?: number;
+  maxTextureSize?: number;
+}): Promise<Reconstruct3DResponse | null> {
+  const url = getMlServiceUrl();
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 90000);
+    const res = await fetch(`${url}/ml/reconstruct-3d`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    if (res.ok) return (await res.json()) as Reconstruct3DResponse;
   } catch {
     return null;
   }

@@ -16,6 +16,12 @@ import {
   getFabricBumpTexture,
   type LoftRing,
 } from '@/lib/mannequin-geometry';
+import {
+  buildClientGarmentTextures,
+  buildTshirtPatternTexture,
+  fastHash,
+  isRealGarmentImage,
+} from '@/lib/garment-textures';
 import { createOccasionHdriTexture, getOccasionHdriConfig } from '@/lib/occasion-hdri';
 import { computeStylingGraphSummary, getConnectedInstanceIds } from '@/lib/styling-graph';
 import type { CanvasEntry, ClothingItem, GarmentFitResult, StylingConnection, UserProfile } from '@/lib/types';
@@ -39,29 +45,107 @@ const FINISH_PRESETS: Record<MannequinFinish, { label: string; color: string; ro
   obsidian: { label: 'Obsidian', color: '#222226', roughness: 0.34, metalness: 0.08, clearcoat: 0.25 },
 };
 
-function disposeGroup(group: THREE.Group) {
+interface CachedGarmentTextures {
+  map: THREE.Texture;
+  bumpMap: THREE.Texture | null;
+  fabricMap: THREE.Texture | null;
+  fabricBumpMap: THREE.Texture | null;
+  tshirtPatternMap?: THREE.Texture | null;
+}
+
+interface TshirtGlbTemplate {
+  geometry: THREE.BufferGeometry;
+  normalMap: THREE.Texture | null;
+  aoMap: THREE.Texture | null;
+  normalScale: THREE.Vector2;
+}
+
+const MATERIAL_TEXTURE_SLOTS = [
+  'map',
+  'bumpMap',
+  'normalMap',
+  'roughnessMap',
+  'metalnessMap',
+  'alphaMap',
+  'emissiveMap',
+  'aoMap',
+  'sheenColorMap',
+] as const;
+
+function disposeGroup(group: THREE.Group, includeShared = false) {
   const geos = new Set<THREE.BufferGeometry>();
   const mats = new Set<THREE.Material>();
+  const texs = new Set<THREE.Texture>();
+
   group.traverse(obj => {
     if (obj instanceof THREE.Mesh) {
-      if (obj.geometry) geos.add(obj.geometry);
-      if (Array.isArray(obj.material)) obj.material.forEach(m => mats.add(m));
-      else if (obj.material) mats.add(obj.material);
+      if (obj.geometry && (includeShared || !obj.geometry.userData?.sharedCached)) {
+        geos.add(obj.geometry);
+      }
+      const list = Array.isArray(obj.material) ? obj.material : obj.material ? [obj.material] : [];
+      for (const m of list) {
+        if (!includeShared && m.userData?.sharedCached) continue;
+        mats.add(m);
+        const rec = m as unknown as Record<string, unknown>;
+        for (const slot of MATERIAL_TEXTURE_SLOTS) {
+          const t = rec[slot];
+          if (t instanceof THREE.Texture && (includeShared || !t.userData?.sharedCached)) {
+            texs.add(t);
+          }
+        }
+      }
     }
   });
+
   while (group.children.length > 0) group.remove(group.children[0]);
+  texs.forEach(t => t.dispose());
   geos.forEach(g => g.dispose());
   mats.forEach(m => m.dispose());
 }
 
+function markSceneSharedCached(root: THREE.Object3D) {
+  root.traverse(obj => {
+    if (obj instanceof THREE.Mesh) {
+      obj.castShadow = true;
+      obj.receiveShadow = true;
+      if (obj.geometry) {
+        obj.geometry.userData = { ...(obj.geometry.userData || {}), sharedCached: true };
+      }
+      const list = Array.isArray(obj.material) ? obj.material : obj.material ? [obj.material] : [];
+      for (const m of list) {
+        m.userData = { ...(m.userData || {}), sharedCached: true };
+        const rec = m as unknown as Record<string, unknown>;
+        for (const slot of MATERIAL_TEXTURE_SLOTS) {
+          const t = rec[slot];
+          if (t instanceof THREE.Texture) {
+            t.userData = { ...(t.userData || {}), sharedCached: true };
+          }
+        }
+      }
+    }
+  });
+}
+
+function getGarmentTextureCacheKey(item: ClothingItem): string {
+  const ver = item.textureAtlasVersion === 3 ? 'v3' : 'v3-re';
+  const sig = `${ver}|${item.textureAtlasUrl || ''}|${item.image || ''}|${item.backImage || ''}|${item.bumpMapUrl || ''}|${item.fabricSwatchUrl || ''}`;
+  return `${item.id}::${fastHash(sig)}`;
+}
+
+function getGlbCacheKey(item: ClothingItem): string {
+  return `${item.id}::${fastHash(item.model3dUrl || '')}`;
+}
+
+function isHatItem(item: ClothingItem): boolean {
+  return item.garmentType === 'hat' || /\b(hat|cap|beanie|beret|fedora|bucket)\b/i.test(item.name);
+}
+
 /**
  * Realistic Sculpted Fashion Mannequin Studio (CLO3D-inspired PBR + Three.js)
- * - Softbox studio IBL via RoomEnvironment + PMREMGenerator
- * - Anatomically asymmetric lofted body (S-curve spine, sculpted face/jaw/ears, bust/waist/hips,
- *   curved organic arms/hands, sculpted legs/calves/arched feet) that morphs live to user cm metrics
- * - Strict body-part occlusion guarantees zero skin bleed through garments
- * - Procedural fabric weave bump textures (wool, denim, knit, cotton, satin, leather)
- * - Optional custom .GLB/.GLTF mannequin loader for Blender/CLO3D studio avatars
+ * - Softbox / 2K real HDRI IBL via PMREMGenerator
+ * - Anatomically asymmetric lofted body morphing live to user cm metrics
+ * - Real-garment multi-view UV photo textures + Sobel height/bump maps (cached & leak-free)
+ * - Optional 1:1 .GLB rigid anchoring for shoes, bags, hats & accessories
  */
 export default function Mannequin3D({
   entries,
@@ -87,6 +171,18 @@ export default function Mannequin3D({
   );
   const hdriConfig = useMemo(() => getOccasionHdriConfig(occasion), [occasion]);
 
+  const realPhotoCount = useMemo(
+    () => chainedEntries.filter(e => isRealGarmentImage(e.item.textureAtlasUrl) || isRealGarmentImage(e.item.image)).length,
+    [chainedEntries]
+  );
+  const rigidGlbCount = useMemo(
+    () =>
+      chainedEntries.filter(
+        e => Boolean(e.item.model3dUrl) && (e.item.category === 'shoes' || e.item.category === 'accessories')
+      ).length,
+    [chainedEntries]
+  );
+
   const mountRef = useRef<HTMLDivElement | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
@@ -94,6 +190,17 @@ export default function Mannequin3D({
   const bodyGroupRef = useRef<THREE.Group | null>(null);
   const customGlbGroupRef = useRef<THREE.Group | null>(null);
   const autoRotateRef = useRef<boolean>(false);
+  const mountedRef = useRef<boolean>(true);
+  const outfitBuildSeqRef = useRef<number>(0);
+
+  // Per-renderer GPU asset caches keyed by item.id + content hash (disposed cleanly on unmount/eviction)
+  const garmentTextureCacheRef = useRef<Map<string, CachedGarmentTextures>>(new Map());
+  const garmentTextureInFlightRef = useRef<Map<string, Promise<CachedGarmentTextures | null>>>(new Map());
+  const glbSceneCacheRef = useRef<Map<string, THREE.Group>>(new Map());
+  const glbInFlightRef = useRef<Map<string, Promise<THREE.Group | null>>>(new Map());
+  const tshirtTemplateRef = useRef<TshirtGlbTemplate | null>(null);
+  const tshirtLoadingRef = useRef<Promise<TshirtGlbTemplate | null> | null>(null);
+  const [tshirtModelReady, setTshirtModelReady] = useState(0);
 
   const sceneRigRef = useRef<{
     scene: THREE.Scene;
@@ -138,8 +245,9 @@ export default function Mannequin3D({
     return () => window.removeEventListener('keydown', onKey);
   }, [expanded]);
 
-  // Initialize Three.js Studio Scene with RoomEnvironment Softbox IBL
+  // Initialize Three.js Studio Scene with PMREM IBL
   useEffect(() => {
+    mountedRef.current = true;
     const container = mountRef.current;
     if (!container) return;
 
@@ -150,7 +258,6 @@ export default function Mannequin3D({
     const width = container.clientWidth || 500;
     const height = container.clientHeight || 520;
 
-    // Slight editorial 3/4 runway angle by default so S-curve anatomy & lapels pop immediately!
     const camera = new THREE.PerspectiveCamera(32, width / height, 0.1, 100);
     camera.position.set(0.95, 1.32, 3.65);
     cameraRef.current = camera;
@@ -165,11 +272,9 @@ export default function Mannequin3D({
     container.innerHTML = '';
     container.appendChild(renderer.domElement);
 
-    // PMREM generator for real-time occasion-reactive HDRI IBL + reflections
     const pmrem = new THREE.PMREMGenerator(renderer);
     pmrem.compileEquirectangularShader();
 
-    // 3-Point Editorial Fashion Photography Lighting (dynamically updated per occasion HDRI)
     const hemi = new THREE.HemisphereLight('#FFFFFF', '#D8D4CC', 0.55);
     scene.add(hemi);
 
@@ -191,7 +296,6 @@ export default function Mannequin3D({
     rimLight.position.set(-1.4, 3.2, -3.1);
     scene.add(rimLight);
 
-    // Seamless Studio Solid Floor (shown in SOLID BG mode) + Transparent Shadow-Catcher (shown in HDRI BG modes!)
     const floorMat = new THREE.MeshStandardMaterial({ color: '#EAE8E2', roughness: 0.86, metalness: 0.02 });
     const solidFloorMesh = new THREE.Mesh(new THREE.CircleGeometry(6.5, 64), floorMat);
     solidFloorMesh.rotation.x = -Math.PI / 2;
@@ -281,13 +385,45 @@ export default function Mannequin3D({
     ro.observe(container);
     window.addEventListener('resize', syncSize);
 
+    const texCache = garmentTextureCacheRef.current;
+    const texInFlight = garmentTextureInFlightRef.current;
+    const glbCache = glbSceneCacheRef.current;
+    const glbInFlight = glbInFlightRef.current;
+
     return () => {
+      mountedRef.current = false;
       cancelAnimationFrame(rafId);
       ro.disconnect();
       window.removeEventListener('resize', syncSize);
-      disposeGroup(bodyGroup);
-      disposeGroup(outfitGroup);
-      disposeGroup(customGlbGroup);
+      disposeGroup(bodyGroup, false);
+      disposeGroup(outfitGroup, false);
+      disposeGroup(customGlbGroup, true);
+
+      // Dispose all cached real-garment textures & parsed .glb GPU resources cleanly
+      texCache.forEach(entry => {
+        entry.map.dispose();
+        entry.bumpMap?.dispose();
+        entry.fabricMap?.dispose();
+        entry.fabricBumpMap?.dispose();
+        entry.tshirtPatternMap?.dispose();
+      });
+      texCache.clear();
+      texInFlight.clear();
+
+      if (tshirtTemplateRef.current) {
+        tshirtTemplateRef.current.geometry.dispose();
+        tshirtTemplateRef.current.normalMap?.dispose();
+        tshirtTemplateRef.current.aoMap?.dispose();
+        tshirtTemplateRef.current = null;
+      }
+      tshirtLoadingRef.current = null;
+
+      glbCache.forEach(sceneGrp => {
+        disposeGroup(sceneGrp, true);
+      });
+      glbCache.clear();
+      glbInFlight.clear();
+
       const rig = sceneRigRef.current;
       if (rig) {
         rig.hdriCache.forEach(entry => {
@@ -307,7 +443,7 @@ export default function Mannequin3D({
     };
   }, []);
 
-  // Dynamically load & apply real 2K photographic Poly Haven CC0 .hdr per Occasion!
+  // Dynamically load & apply real 2K photographic Poly Haven CC0 .hdr per Occasion
   useEffect(() => {
     const rig = sceneRigRef.current;
     if (!rig) return;
@@ -383,7 +519,6 @@ export default function Mannequin3D({
       return;
     }
 
-    // Apply instant fallback while the real 2K .hdr streams in (~80-150ms from /public/hdri)
     const fallbackTex = createOccasionHdriTexture(cfg, 128, 64);
     const fallbackRT = rig.pmrem.fromEquirectangular(fallbackTex);
     applyEnvironment(fallbackRT.texture, fallbackTex, false);
@@ -417,7 +552,6 @@ export default function Mannequin3D({
       },
       undefined,
       () => {
-        // Keep procedural fallback if local .hdr is missing
         if (sceneRigRef.current === rig) {
           rig.hdriCache.set(cfg.key, { envRT: fallbackRT, rawTex: fallbackTex, isPhoto: false });
           if (hdriReqSeqRef.current === reqId) setHdriLoading(false);
@@ -429,7 +563,7 @@ export default function Mannequin3D({
     );
   }, [hdriConfig, backdropMode, customHdriName, sceneReadyTick]);
 
-  // Optional custom .HDR equirectangular file upload (Poly Haven / studio HDRIs)
+  // Optional custom .HDR equirectangular file upload
   const handleHdriUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     const rig = sceneRigRef.current;
@@ -480,9 +614,8 @@ export default function Mannequin3D({
       gltf => {
         const grp = customGlbGroupRef.current;
         if (!grp) return;
-        disposeGroup(grp);
+        disposeGroup(grp, true);
         const model = gltf.scene;
-        // Auto-normalize uploaded GLB height to 1.80m standing cleanly on pedestal (y=0.036)
         const box = new THREE.Box3().setFromObject(model);
         const size = new THREE.Vector3();
         const center = new THREE.Vector3();
@@ -509,21 +642,45 @@ export default function Mannequin3D({
   };
 
   const clearCustomGlb = () => {
-    if (customGlbGroupRef.current) disposeGroup(customGlbGroupRef.current);
+    if (customGlbGroupRef.current) disposeGroup(customGlbGroupRef.current, true);
     setCustomGlbName(null);
   };
 
-  // Build Realistic Anatomical Mannequin + Tailored Draped Garments
+  // Build Realistic Anatomical Mannequin + Real-Photo Textured & Rigid-GLB 3D Garments
   useEffect(() => {
     const bodyGroup = bodyGroupRef.current;
     const outfitGroup = outfitGroupRef.current;
     if (!bodyGroup || !outfitGroup) return;
 
-    disposeGroup(bodyGroup);
-    disposeGroup(outfitGroup);
+    const seq = ++outfitBuildSeqRef.current;
+    disposeGroup(bodyGroup, false);
+    disposeGroup(outfitGroup, false);
 
-    // If user loaded a custom .GLB mannequin, hide procedural anatomy so theirs takes center stage
     if (customGlbName) return;
+
+    // Prune GPU caches cleanly when above LRU cap so long sessions never leak WebGL memory
+    const activeTexKeys = new Set(chainedEntries.map(e => getGarmentTextureCacheKey(e.item)));
+    if (garmentTextureCacheRef.current.size > 24) {
+      for (const [key, val] of garmentTextureCacheRef.current.entries()) {
+        if (!activeTexKeys.has(key)) {
+          val.map.dispose();
+          val.bumpMap?.dispose();
+          val.fabricMap?.dispose();
+          val.fabricBumpMap?.dispose();
+          val.tshirtPatternMap?.dispose();
+          garmentTextureCacheRef.current.delete(key);
+        }
+      }
+    }
+    const activeGlbKeys = new Set(chainedEntries.filter(e => e.item.model3dUrl).map(e => getGlbCacheKey(e.item)));
+    if (glbSceneCacheRef.current.size > 16) {
+      for (const [key, grp] of glbSceneCacheRef.current.entries()) {
+        if (!activeGlbKeys.has(key)) {
+          disposeGroup(grp, true);
+          glbSceneCacheRef.current.delete(key);
+        }
+      }
+    }
 
     const chestS = Math.max(0.84, Math.min(1.24, (userProfile.chest || 88) / 88));
     const waistS = Math.max(0.82, Math.min(1.26, (userProfile.waist || 68) / 68));
@@ -532,7 +689,6 @@ export default function Mannequin3D({
     const shMod =
       userProfile.bodyShape === 'Inverted Triangle' ? 1.09 : userProfile.bodyShape === 'Pear / Triangle' ? 0.94 : 1.0;
 
-    // Only render garments that are connected into a styling chain on the 2D flatlay
     const graph = computeStylingGraphSummary(chainedEntries, connections);
     const botEntry = chainedEntries.find(e => e.item.category === 'bottoms');
     const shoeEntry = chainedEntries.find(e => e.item.category === 'shoes');
@@ -557,7 +713,6 @@ export default function Mannequin3D({
     const hasShoes = Boolean(shoeEntry);
     const bottomHemMode = botEntry ? graph.bottomHemModes[botEntry.instanceId]?.mode || 'default' : 'default';
 
-    // Realistic Satin-Porcelain / Natural Studio PBR Material
     const fin = FINISH_PRESETS[finish];
     const skinMat = new THREE.MeshPhysicalMaterial({
       color: fin.color,
@@ -567,42 +722,52 @@ export default function Mannequin3D({
       clearcoatRoughness: 0.45,
     });
 
-    // Shared 3D Anatomical Arm & Leg Splines (exact curves shared by skin AND clothing!)
     const shX = 0.184 * chestS * shMod;
     const hipX = 0.088 * hipS;
 
     const getArmCurve = (side: -1 | 1) =>
       new THREE.CatmullRomCurve3([
-        new THREE.Vector3(side * (shX - 0.012), 1.486, -0.004), // deltoid root
-        new THREE.Vector3(side * (shX + 0.024), 1.365, -0.008), // mid bicep
-        new THREE.Vector3(side * (shX + 0.044), 1.235, -0.014), // natural slightly back elbow
-        new THREE.Vector3(side * (shX + 0.056), 1.115, 0.008),  // forearm swell
-        new THREE.Vector3(side * (shX + 0.062), 0.995, 0.032),  // relaxed wrist slightly forward
+        new THREE.Vector3(side * (shX - 0.012), 1.486, -0.004),
+        new THREE.Vector3(side * (shX + 0.024), 1.365, -0.008),
+        new THREE.Vector3(side * (shX + 0.044), 1.235, -0.014),
+        new THREE.Vector3(side * (shX + 0.056), 1.115, 0.008),
+        new THREE.Vector3(side * (shX + 0.062), 0.995, 0.032),
+      ]);
+
+    // Smooth anatomical shoulder-to-wrist sleeve curve nested cleanly inside the upper shoulder seam
+    // so sleeves flow organically out of the torso without needing a protruding sphere shoulder ball.
+    const getSleeveCurve = (side: -1 | 1) =>
+      new THREE.CatmullRomCurve3([
+        new THREE.Vector3(side * (shX - 0.048), 1.498, -0.004),
+        new THREE.Vector3(side * (shX - 0.006), 1.466, -0.005),
+        new THREE.Vector3(side * (shX + 0.024), 1.365, -0.008),
+        new THREE.Vector3(side * (shX + 0.044), 1.235, -0.014),
+        new THREE.Vector3(side * (shX + 0.056), 1.115, 0.008),
+        new THREE.Vector3(side * (shX + 0.062), 0.995, 0.032),
       ]);
 
     const getLegCurve = (side: -1 | 1) =>
       new THREE.CatmullRomCurve3([
-        new THREE.Vector3(side * hipX, 0.945, -0.004),         // hip socket
-        new THREE.Vector3(side * (hipX * 0.98), 0.74, 0.008),  // quadriceps swell
-        new THREE.Vector3(side * (hipX * 0.94), 0.525, 0.012), // knee cap
-        new THREE.Vector3(side * (hipX * 0.92), 0.345, -0.008),// calf gastrocnemius curve
-        new THREE.Vector3(side * (hipX * 0.90), 0.110, -0.004),// slim ankle
+        new THREE.Vector3(side * hipX, 0.945, -0.004),
+        new THREE.Vector3(side * (hipX * 0.98), 0.74, 0.008),
+        new THREE.Vector3(side * (hipX * 0.94), 0.525, 0.012),
+        new THREE.Vector3(side * (hipX * 0.92), 0.345, -0.008),
+        new THREE.Vector3(side * (hipX * 0.90), 0.110, -0.004),
       ]);
 
-    // Parametric anatomical torso rings (true human S-curve: chest/bust, sternum, arched waist, glutes)
     const buildTorsoRings = (easeX = 0, easeF = 0, easeB = 0, minY = 0.90, maxY = 1.56, pleatFreq = 0, pleatAmp = 0): LoftRing[] => {
       const base: LoftRing[] = [
         { y: 0.90, rx: 0.118 * hipS, rzFront: 0.088 * hipS, rzBack: 0.104 * hipS, zOff: -0.006, glute: 0.012 },
         { y: 0.96, rx: 0.168 * hipS, rzFront: 0.104 * hipS, rzBack: 0.132 * hipS, zOff: -0.008, glute: 0.022 },
         { y: 1.03, rx: 0.174 * hipS, rzFront: 0.108 * hipS, rzBack: 0.128 * hipS, zOff: -0.004, glute: 0.016 },
         { y: 1.10, rx: 0.146 * waistS, rzFront: 0.098 * waistS, rzBack: 0.100 * waistS, zOff: 0.006 },
-        { y: 1.18, rx: 0.125 * waistS, rzFront: 0.092 * waistS, rzBack: 0.086 * waistS, zOff: 0.010 }, // sculpted narrow waist + lumbar curve
+        { y: 1.18, rx: 0.125 * waistS, rzFront: 0.092 * waistS, rzBack: 0.086 * waistS, zOff: 0.010 },
         { y: 1.26, rx: 0.140 * chestS, rzFront: 0.104 * chestS, rzBack: 0.096 * chestS, zOff: 0.006 },
         { y: 1.35, rx: 0.156 * chestS, rzFront: 0.122 * chestS, rzBack: 0.106 * chestS, zOff: 0.002, bust: 0.022 * chestS, sternum: 0.012 },
         { y: 1.42, rx: 0.166 * chestS * shMod, rzFront: 0.112 * chestS, rzBack: 0.105 * chestS, zOff: -0.002, bust: 0.010 * chestS, sternum: 0.008 },
-        { y: 1.485, rx: 0.180 * chestS * shMod, rzFront: 0.088 * chestS, rzBack: 0.092 * chestS, zOff: -0.004 }, // clavicles & shoulder line
-        { y: 1.535, rx: 0.116 * shMod, rzFront: 0.066, rzBack: 0.068, zOff: -0.004 }, // trapezius slope
-        { y: 1.560, rx: 0.058, rzFront: 0.054, rzBack: 0.056, zOff: -0.004 },         // collar base
+        { y: 1.485, rx: 0.180 * chestS * shMod, rzFront: 0.088 * chestS, rzBack: 0.092 * chestS, zOff: -0.004 },
+        { y: 1.535, rx: 0.116 * shMod, rzFront: 0.066, rzBack: 0.068, zOff: -0.004 },
+        { y: 1.560, rx: 0.058, rzFront: 0.054, rzBack: 0.056, zOff: -0.004 },
       ];
       return base
         .filter(r => r.y >= minY - 0.001 && r.y <= maxY + 0.001)
@@ -622,11 +787,67 @@ export default function Mannequin3D({
     // =========================================================================
     // 1. REALISTIC SCULPTED ANATOMY (STRICTLY OCCLUDED UNDER GARMENTS)
     // =========================================================================
-
-    // Sculpted Head, Face, Neck & Ears (always visible)
     bodyGroup.add(createSculptedHeadGroup(skinMat));
 
-    // Exposed Torso (hidden when covered by a closed top; gently recessed when ONLY open outerwear is worn)
+    // Preload the sculpted 3D T-shirt .glb template once when any tee is equipped
+    const hasRealTshirtModelNeeded = upperStack.some(n => n.entry.item.garmentType === 'tee' && n.wearMode !== 'layered-open');
+    if (hasRealTshirtModelNeeded && !tshirtTemplateRef.current && !tshirtLoadingRef.current) {
+      const loader = new GLTFLoader();
+      tshirtLoadingRef.current = new Promise<TshirtGlbTemplate | null>(resolve => {
+        loader.load(
+          '/models/tshirt.glb',
+          gltf => {
+            if (!mountedRef.current) {
+              disposeGroup(gltf.scene, true);
+              resolve(null);
+              return;
+            }
+            let foundMesh: THREE.Mesh | null = null;
+            gltf.scene.traverse(obj => {
+              if (!foundMesh && obj instanceof THREE.Mesh && obj.geometry) {
+                foundMesh = obj;
+              }
+            });
+            if (!foundMesh) {
+              disposeGroup(gltf.scene, true);
+              resolve(null);
+              return;
+            }
+            const mesh = foundMesh as THREE.Mesh;
+            const srcGeo = mesh.geometry.clone();
+            const srcMat = (Array.isArray(mesh.material) ? mesh.material[0] : mesh.material) as THREE.MeshStandardMaterial | undefined;
+            const normalMap = srcMat?.normalMap || null;
+            const aoMap = srcMat?.aoMap || null;
+            if (normalMap) normalMap.userData = { ...(normalMap.userData || {}), sharedCached: true };
+            if (aoMap) aoMap.userData = { ...(aoMap.userData || {}), sharedCached: true };
+            // Dispose redundant source geometry/material wrapper while preserving normalMap & aoMap
+            mesh.geometry.dispose();
+            srcMat?.dispose();
+
+            const tpl: TshirtGlbTemplate = {
+              geometry: srcGeo,
+              normalMap,
+              aoMap,
+              normalScale: new THREE.Vector2(0.55, 0.55),
+            };
+            tshirtTemplateRef.current = tpl;
+            setTshirtModelReady(v => v + 1);
+            resolve(tpl);
+          },
+          undefined,
+          () => {
+            tshirtLoadingRef.current = null;
+            resolve(null);
+          }
+        );
+      });
+    }
+
+    // Exposed Torso (hidden when covered by a closed top; show clean collarbone/throat under sculpted 3D crewneck tees!)
+    const hasScoopedTeeTop =
+      hasRealTshirtModelNeeded &&
+      Boolean(tshirtTemplateRef.current) &&
+      !upperStack.some(n => n.entry.item.garmentType !== 'tee' && n.wearMode !== 'layered-open');
     if (!hasAnyClosedUpper) {
       const shrink = hasAnyOpenUpper ? -0.016 : 0;
       const minY = hasBottoms ? 1.12 : 0.90;
@@ -636,7 +857,6 @@ export default function Mannequin3D({
       torsoMesh.receiveShadow = true;
       bodyGroup.add(torsoMesh);
 
-      // Subtle anatomical seam line on bare mannequin (classic couture dress-form aesthetic!)
       if (!hasAnyOpenUpper) {
         const seamMat = new THREE.MeshStandardMaterial({ color: finish === 'obsidian' ? '#3A3A40' : '#CBC5BA', roughness: 0.8 });
         const waistLine = new THREE.Mesh(new THREE.TorusGeometry(0.125 * waistS, 0.0022, 8, 40), seamMat);
@@ -645,52 +865,55 @@ export default function Mannequin3D({
         waistLine.position.set(0, 1.18, 0.008);
         bodyGroup.add(waistLine);
       }
+    } else if (hasScoopedTeeTop) {
+      // Sculpted upper clavicle & throat visible naturally inside the real 3D T-shirt's scooped crewneck opening
+      const collarSkinRings = buildTorsoRings(-0.018, -0.014, -0.014, 1.485, 1.56);
+      if (collarSkinRings.length >= 2) {
+        const neckBase = new THREE.Mesh(createAnatomicalLoft(collarSkinRings, 40, 0), skinMat);
+        neckBase.castShadow = true;
+        neckBase.receiveShadow = true;
+        bodyGroup.add(neckBase);
+      }
     }
 
-    // Exposed Arms & Sculpted Hands
     ([-1, 1] as const).forEach(side => {
       const armCurve = getArmCurve(side);
       const skinArmRadius = (t: number) => {
-        if (t < 0.16) return 0.044 - t * 0.03;       // deltoid shoulder swell
-        if (t < 0.48) return 0.038 - (t - 0.16) * 0.022; // bicep -> elbow
-        if (t < 0.65) return 0.031 + Math.sin(((t - 0.48) / 0.17) * Math.PI) * 0.004; // upper forearm muscle
-        return 0.031 - (t - 0.65) * 0.032;           // taper to slender wrist (0.020)
+        if (t < 0.16) return 0.044 - t * 0.03;
+        if (t < 0.48) return 0.038 - (t - 0.16) * 0.022;
+        if (t < 0.65) return 0.031 + Math.sin(((t - 0.48) / 0.17) * Math.PI) * 0.004;
+        return 0.031 - (t - 0.65) * 0.032;
       };
 
       if (!hasLongSleeves && !hasShortSleeves) {
-        const armGeo = createVariableTube(armCurve, skinArmRadius, 28, 22, 0.0, 1.0, true);
-        const armMesh = new THREE.Mesh(armGeo, skinMat);
+        const armMesh = new THREE.Mesh(createVariableTube(armCurve, skinArmRadius, 28, 22, 0.0, 1.0, true), skinMat);
         armMesh.castShadow = true;
         armMesh.receiveShadow = true;
         bodyGroup.add(armMesh);
       } else if (hasShortSleeves) {
-        // Starts cleanly inside the tee's short sleeve opening (t = 0.34 -> 1.0)
-        const armGeo = createVariableTube(armCurve, skinArmRadius, 22, 20, 0.34, 1.0, true);
-        const armMesh = new THREE.Mesh(armGeo, skinMat);
+        // Starts cleanly inside the real 3D T-shirt's open short sleeve (t = 0.25 -> 1.0) so arms exit naturally with zero shoulder bleed
+        const armStart = tshirtTemplateRef.current ? 0.25 : 0.34;
+        const armMesh = new THREE.Mesh(createVariableTube(armCurve, skinArmRadius, 22, 20, armStart, 1.0, true), skinMat);
         armMesh.castShadow = true;
         bodyGroup.add(armMesh);
       } else if (hasRolledOuterSleeve && upperStack.length === 1) {
-        // Rolled sleeves expose clean forearm to wrist
         const forearmGeo = createVariableTube(armCurve, skinArmRadius, 14, 18, 0.70, 1.0, true);
         bodyGroup.add(new THREE.Mesh(forearmGeo, skinMat));
       } else {
-        // Long sleeves: only tiny wrist exit stub inside cuff (t = 0.92 -> 1.0)
         const wristGeo = createVariableTube(armCurve, skinArmRadius, 8, 16, 0.92, 1.0, true);
         bodyGroup.add(new THREE.Mesh(wristGeo, skinMat));
       }
 
-      // Always render sculpted hand + thumb + fingers at wrist end
       bodyGroup.add(createSculptedHand(armCurve.getPointAt(1), side, skinMat));
     });
 
-    // Exposed Legs & Arched Feet
     ([-1, 1] as const).forEach(side => {
       const legCurve = getLegCurve(side);
       const skinLegRadius = (t: number) => {
-        if (t < 0.25) return (0.072 - t * 0.048) * hipS; // upper thigh / quad
-        if (t < 0.52) return 0.060 * hipS - (t - 0.25) * 0.062; // taper to knee (0.043)
-        if (t < 0.72) return 0.043 + Math.sin(((t - 0.52) / 0.20) * Math.PI) * 0.008; // sculpted calf muscle
-        return 0.043 - (t - 0.72) * 0.055; // slim Achilles ankle (0.028)
+        if (t < 0.25) return (0.072 - t * 0.048) * hipS;
+        if (t < 0.52) return 0.060 * hipS - (t - 0.25) * 0.062;
+        if (t < 0.72) return 0.043 + Math.sin(((t - 0.52) / 0.20) * Math.PI) * 0.008;
+        return 0.043 - (t - 0.72) * 0.055;
       };
 
       if (!hasTrousers && !isSkirt) {
@@ -699,12 +922,10 @@ export default function Mannequin3D({
         legMesh.receiveShadow = true;
         bodyGroup.add(legMesh);
       } else if (isSkirt) {
-        // Midi skirt: expose sculpted lower calves & ankles (t = 0.56 -> 1.0)
         const calfMesh = new THREE.Mesh(createVariableTube(legCurve, skinLegRadius, 18, 22, 0.56, 1, true), skinMat);
         calfMesh.castShadow = true;
         bodyGroup.add(calfMesh);
       } else if (hasTrousers && bottomHemMode === 'cuffed') {
-        // Cuffed hem cleanly exposes slim ankle above footwear
         const ankleGeo = createVariableTube(legCurve, skinLegRadius, 10, 18, 0.86, 1, true);
         bodyGroup.add(new THREE.Mesh(ankleGeo, skinMat));
       } else if (hasTrousers && !hasShoes) {
@@ -720,11 +941,211 @@ export default function Mannequin3D({
     bodyGroup.scale.set(1, heightS, 1);
 
     // =========================================================================
-    // 2. REALISTIC DRAPED & TEXTURED 3D GARMENTS (PBR FABRIC BUMP + ZERO BLEED)
+    // 2. REAL-PHOTO UV TEXTURE & SOBEL BUMP LOADER + CACHED RIGID .GLB LOADER
     // =========================================================================
-    const makeClothMat = (item: ClothingItem, opts?: { shade?: number; isOuter?: boolean; layerDepth?: number }) => {
-      const baseHex = getColorHex(item.color);
+    const textureLoader = new THREE.TextureLoader();
+    const gltfLoader = new GLTFLoader();
+    const maxAniso = Math.min(8, sceneRigRef.current?.renderer.capabilities.getMaxAnisotropy() || 4);
+
+    const loadThreeTexture = (
+      url: string,
+      isSrgb: boolean,
+      repeatTile = false,
+      flipY = true
+    ): Promise<THREE.Texture | null> =>
+      new Promise(resolve => {
+        textureLoader.load(
+          url,
+          tex => {
+            if (!mountedRef.current) {
+              tex.dispose();
+              resolve(null);
+              return;
+            }
+            tex.flipY = flipY;
+            tex.colorSpace = isSrgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+            tex.wrapS = repeatTile ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
+            tex.wrapT = repeatTile ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
+            if (repeatTile) tex.repeat.set(2, 2);
+            tex.anisotropy = maxAniso;
+            tex.userData = { ...(tex.userData || {}), sharedCached: true };
+            resolve(tex);
+          },
+          undefined,
+          () => resolve(null)
+        );
+      });
+
+    const getOrLoadGarmentTextures = (item: ClothingItem): Promise<CachedGarmentTextures | null> => {
+      const key = getGarmentTextureCacheKey(item);
+      const cached = garmentTextureCacheRef.current.get(key);
+      if (cached) return Promise.resolve(cached);
+
+      const inFlight = garmentTextureInFlightRef.current.get(key);
+      if (inFlight) return inFlight;
+
+      const task = (async (): Promise<CachedGarmentTextures | null> => {
+        try {
+          const hasV3Atlas =
+            item.textureAtlasVersion === 3 &&
+            isRealGarmentImage(item.textureAtlasUrl) &&
+            isRealGarmentImage(item.fabricSwatchUrl);
+
+          let atlasUrl = hasV3Atlas ? item.textureAtlasUrl! : '';
+          let bumpUrl = hasV3Atlas && isRealGarmentImage(item.bumpMapUrl) ? item.bumpMapUrl! : '';
+          let fabricUrl = hasV3Atlas && isRealGarmentImage(item.fabricSwatchUrl) ? item.fabricSwatchUrl! : '';
+          let fabricBumpUrl = '';
+
+          // Auto-rectify raw photos OR legacy v1/v2 atlases using our v3 print-free cloth swatch extractor
+          if (!atlasUrl && isRealGarmentImage(item.image)) {
+            const built = await buildClientGarmentTextures(item.image, item.backImage, 1024);
+            atlasUrl = built.textureAtlasUrl;
+            bumpUrl = built.bumpMapUrl;
+            fabricUrl = built.fabricSwatchUrl || '';
+            fabricBumpUrl = built.fabricBumpUrl || '';
+          } else if (!atlasUrl && isRealGarmentImage(item.textureAtlasUrl)) {
+            atlasUrl = item.textureAtlasUrl!;
+            bumpUrl = isRealGarmentImage(item.bumpMapUrl) ? item.bumpMapUrl! : '';
+          }
+
+          if (!atlasUrl) return null;
+
+          // For T-shirts, also bake the 1024x1024 sewing-pattern UV sheet aligned to `/models/tshirt.glb`
+          const tshirtPatternUrl =
+            item.garmentType === 'tee' ? await buildTshirtPatternTexture(atlasUrl, fabricUrl || null) : null;
+
+          const [mapTex, bumpTex, fabricTex, fabricBumpTex, tshirtPatternTex] = await Promise.all([
+            loadThreeTexture(atlasUrl, true, false, true),
+            bumpUrl ? loadThreeTexture(bumpUrl, false, false, true) : Promise.resolve(null),
+            fabricUrl ? loadThreeTexture(fabricUrl, true, true, true) : Promise.resolve(null),
+            fabricBumpUrl ? loadThreeTexture(fabricBumpUrl, false, true, true) : Promise.resolve(null),
+            tshirtPatternUrl ? loadThreeTexture(tshirtPatternUrl, true, false, false) : Promise.resolve(null),
+          ]);
+
+          if (!mapTex || !mountedRef.current) {
+            mapTex?.dispose();
+            bumpTex?.dispose();
+            fabricTex?.dispose();
+            fabricBumpTex?.dispose();
+            tshirtPatternTex?.dispose();
+            return null;
+          }
+
+          const entry: CachedGarmentTextures = {
+            map: mapTex,
+            bumpMap: bumpTex,
+            fabricMap: fabricTex,
+            fabricBumpMap: fabricBumpTex,
+            tshirtPatternMap: tshirtPatternTex,
+          };
+          garmentTextureCacheRef.current.set(key, entry);
+          return entry;
+        } catch {
+          return null;
+        } finally {
+          garmentTextureInFlightRef.current.delete(key);
+        }
+      })();
+
+      garmentTextureInFlightRef.current.set(key, task);
+      return task;
+    };
+
+    const getOrLoadRigidGlbTemplate = (item: ClothingItem): Promise<THREE.Group | null> => {
+      const url = item.model3dUrl;
+      if (!url) return Promise.resolve(null);
+      const key = getGlbCacheKey(item);
+      const cached = glbSceneCacheRef.current.get(key);
+      if (cached) return Promise.resolve(cached);
+
+      const inFlight = glbInFlightRef.current.get(key);
+      if (inFlight) return inFlight;
+
+      const task = new Promise<THREE.Group | null>(resolve => {
+        gltfLoader.load(
+          url,
+          gltf => {
+            glbInFlightRef.current.delete(key);
+            if (!mountedRef.current) {
+              disposeGroup(gltf.scene, true);
+              resolve(null);
+              return;
+            }
+            const tpl = gltf.scene;
+            markSceneSharedCached(tpl);
+            glbSceneCacheRef.current.set(key, tpl);
+            resolve(tpl);
+          },
+          undefined,
+          () => {
+            glbInFlightRef.current.delete(key);
+            resolve(null);
+          }
+        );
+      });
+
+      glbInFlightRef.current.set(key, task);
+      return task;
+    };
+
+    const mountRigidGlbAtAnchor = (
+      item: ClothingItem,
+      fallbackGroup: THREE.Group,
+      opts: {
+        targetMaxDim: number;
+        anchorPos: THREE.Vector3;
+        rotation?: THREE.Euler;
+        alignBottom?: boolean;
+        mirrorX?: boolean;
+      }
+    ) => {
+      if (!item.model3dUrl) return;
+      const applyTemplate = (tpl: THREE.Group) => {
+        if (!mountedRef.current || outfitBuildSeqRef.current !== seq) return;
+        const instance = tpl.clone(true);
+        const box = new THREE.Box3().setFromObject(instance);
+        const size = new THREE.Vector3();
+        const center = new THREE.Vector3();
+        box.getSize(size);
+        box.getCenter(center);
+        const maxDim = Math.max(size.x, size.y, size.z, 1e-4);
+        const s = opts.targetMaxDim / maxDim;
+
+        const wrapper = new THREE.Group();
+        wrapper.position.copy(opts.anchorPos);
+        if (opts.rotation) wrapper.rotation.copy(opts.rotation);
+
+        instance.scale.set(opts.mirrorX ? -s : s, s, s);
+        instance.position.set(
+          (opts.mirrorX ? center.x : -center.x) * s,
+          opts.alignBottom ? -box.min.y * s : -center.y * s,
+          -center.z * s
+        );
+        wrapper.add(instance);
+
+        // Hide procedural placeholder cleanly once 1:1 .glb is ready
+        fallbackGroup.visible = false;
+        outfitGroup.add(wrapper);
+      };
+
+      const cached = glbSceneCacheRef.current.get(getGlbCacheKey(item));
+      if (cached) {
+        applyTemplate(cached);
+      } else {
+        getOrLoadRigidGlbTemplate(item).then(tpl => {
+          if (tpl) applyTemplate(tpl);
+        });
+      }
+    };
+
+    const makeClothMat = (
+      item: ClothingItem,
+      opts?: { shade?: number; isOuter?: boolean; layerDepth?: number; allowAlpha?: boolean; useFabricSwatch?: boolean }
+    ) => {
+      const hasRealPhoto = isRealGarmentImage(item.textureAtlasUrl) || isRealGarmentImage(item.image);
+      const baseHex = hasRealPhoto && item.aiTagMeta?.dominantHex ? item.aiTagMeta.dominantHex : getColorHex(item.color);
       const hex = opts?.shade ? shadeHex(baseHex, opts.shade) : baseHex;
+
       const isSatin = item.vibe === 'avant-garde' || /silk|satin/i.test(item.name);
       const isKnit = item.garmentType === 'knit';
       const isDenim = item.garmentType === 'jeans' || /denim/i.test(item.name);
@@ -732,26 +1153,51 @@ export default function Mannequin3D({
       const isWool = item.garmentType === 'blazer' || item.garmentType === 'trench' || item.garmentType === 'trousers';
 
       const texKind = isLeather ? 'leather' : isSatin ? 'satin' : isKnit ? 'knit' : isDenim ? 'denim' : isWool ? 'wool' : 'cotton';
-      const bump = getFabricBumpTexture(texKind);
+      const proceduralBump = getFabricBumpTexture(texKind);
+      const realBumpScale = isKnit ? 0.0068 : isDenim ? 0.0058 : isLeather ? 0.0042 : 0.0036;
 
       const mat = new THREE.MeshPhysicalMaterial({
         color: hex,
-        roughness: isLeather ? 0.34 : isSatin ? 0.28 : isKnit ? 0.90 : isWool ? 0.80 : 0.84,
-        metalness: item.color === 'silver' ? 0.65 : isSatin ? 0.14 : 0.02,
-        sheen: isLeather ? 0.2 : isSatin ? 0.85 : 0.45,
-        sheenRoughness: isSatin ? 0.35 : 0.72,
-        sheenColor: new THREE.Color(shadeHex(hex, 22)),
-        bumpMap: bump || undefined,
-        bumpScale: isKnit ? 0.006 : isDenim ? 0.004 : 0.0025,
+        roughness: isLeather ? 0.34 : isSatin ? 0.28 : isKnit ? 0.92 : isWool ? 0.84 : 0.89,
+        metalness: item.color === 'silver' ? 0.65 : isSatin ? 0.14 : 0.01,
+        sheen: isLeather ? 0.2 : isSatin ? 0.82 : 0.36,
+        sheenRoughness: isSatin ? 0.35 : 0.78,
+        sheenColor: new THREE.Color(shadeHex(hex, 18)),
+        bumpMap: proceduralBump || undefined,
+        bumpScale: isKnit ? 0.0055 : isDenim ? 0.004 : 0.0022,
+        transparent: Boolean(opts?.allowAlpha),
+        alphaTest: opts?.allowAlpha ? 0.12 : 0.02,
         side: THREE.DoubleSide,
       });
 
-      if (!opts?.shade && item.image && item.image.startsWith('data:image/png')) {
-        const tex = new THREE.TextureLoader().load(item.image);
-        tex.colorSpace = THREE.SRGBColorSpace;
-        mat.map = tex;
-        mat.color = new THREE.Color('#FFFFFF');
-        mat.needsUpdate = true;
+      if (hasRealPhoto) {
+        const applyLoadedTextures = (loaded: CachedGarmentTextures) => {
+          if (!mountedRef.current || outfitBuildSeqRef.current !== seq) return;
+          if (opts?.useFabricSwatch && loaded.fabricMap) {
+            mat.map = loaded.fabricMap;
+            mat.bumpMap = loaded.fabricBumpMap || proceduralBump || loaded.bumpMap || null;
+            mat.bumpScale = realBumpScale * 0.85;
+          } else {
+            mat.map = loaded.map;
+            if (loaded.bumpMap) {
+              mat.bumpMap = loaded.bumpMap;
+              mat.bumpScale = realBumpScale;
+            }
+          }
+          // Subtle tone modulation on trim/collar/lapel while keeping real cloth hue accurate
+          const photoShade = opts?.shade ? Math.round(opts.shade * 0.45) : 0;
+          mat.color.set(photoShade ? shadeHex('#FFFFFF', photoShade) : '#FFFFFF');
+          mat.needsUpdate = true;
+        };
+
+        const cached = garmentTextureCacheRef.current.get(getGarmentTextureCacheKey(item));
+        if (cached) {
+          applyLoadedTextures(cached);
+        } else {
+          getOrLoadGarmentTextures(item).then(loaded => {
+            if (loaded) applyLoadedTextures(loaded);
+          });
+        }
       }
 
       if (opts?.isOuter || (opts?.layerDepth && opts.layerDepth > 0)) {
@@ -772,7 +1218,6 @@ export default function Mannequin3D({
             ? 0.011
             : 0.006;
 
-    // Precompute progressive radial ease per upper layer so stacked tops/outerwear never z-fight or bleed
     const layerEaseByInstance: Record<string, number> = {};
     let runningEase = 0;
     upperStack.forEach((node, idx) => {
@@ -783,11 +1228,11 @@ export default function Mannequin3D({
     });
     const topMostEase = runningEase;
 
-    // --- LAYER A: BOTTOMS (Respects cuffed-above, tucked-into-boots, draped-over-shoe) ---
+    // --- LAYER A: BOTTOMS (UV-mapped Front/Back pelvis + legs; respects cuffed/into-boots/full-break) ---
     if (botEntry) {
       const item = botEntry.item;
       const botMat = makeClothMat(item);
-      const trimMat = makeClothMat(item, { shade: -16 });
+      const trimMat = makeClothMat(item, { shade: -14, useFabricSwatch: true });
       const wideAdd = item.silhouette === 'oversized' ? 0.030 : item.silhouette === 'relaxed' ? 0.018 : 0.008;
 
       if (item.garmentType === 'skirt') {
@@ -799,25 +1244,33 @@ export default function Mannequin3D({
           { y: 1.15, rx: 0.133 * waistS + 0.006, rzFront: 0.098 * waistS + 0.006, rzBack: 0.095 * waistS + 0.006, zOff: 0.008 },
           { y: 1.18, rx: 0.130 * waistS + 0.006, rzFront: 0.096 * waistS + 0.006, rzBack: 0.092 * waistS + 0.006, zOff: 0.009 },
         ];
-        const skirtMesh = new THREE.Mesh(createAnatomicalLoft(skirtRings, 56, 0), botMat);
+        const skirtMesh = new THREE.Mesh(
+          createAnatomicalLoft(skirtRings, 56, 0, { frontU: [0.04, 0.46], backU: [0.54, 0.96], vRange: [0.02, 0.98] }),
+          botMat
+        );
         skirtMesh.castShadow = true;
         skirtMesh.receiveShadow = true;
         outfitGroup.add(skirtMesh);
       } else {
-        // High-rise contoured trouser hip & pelvis shell
         const hipRings = buildTorsoRings(0.008 + wideAdd * 0.35, 0.010 + wideAdd * 0.3, 0.010 + wideAdd * 0.3, 0.90, 1.18, 6, 0.0025);
-        const hipMesh = new THREE.Mesh(createAnatomicalLoft(hipRings, 48, 0), botMat);
+        const hipMesh = new THREE.Mesh(
+          createAnatomicalLoft(hipRings, 48, 0, { frontU: [0.06, 0.44], backU: [0.56, 0.94], vRange: [0.68, 0.98] }),
+          botMat
+        );
         hipMesh.castShadow = true;
         hipMesh.receiveShadow = true;
         outfitGroup.add(hipMesh);
 
-        // Structured waistband
         const wbRings = buildTorsoRings(0.011 + wideAdd * 0.25, 0.013 + wideAdd * 0.2, 0.013 + wideAdd * 0.2, 1.14, 1.185);
         if (wbRings.length >= 2) {
-          outfitGroup.add(new THREE.Mesh(createAnatomicalLoft(wbRings, 44, 0), trimMat));
+          outfitGroup.add(
+            new THREE.Mesh(
+              createAnatomicalLoft(wbRings, 44, 0, { frontU: [0.06, 0.44], backU: [0.56, 0.94], vRange: [0.91, 0.99] }),
+              trimMat
+            )
+          );
         }
 
-        // Smooth curved trouser legs honoring footwear styling link
         ([-1, 1] as const).forEach(side => {
           const legCurve = getLegCurve(side);
           const legEnd =
@@ -830,6 +1283,11 @@ export default function Mannequin3D({
                   : hasShoes && shoeEntry!.item.garmentType === 'boots'
                     ? 0.94
                     : 0.99;
+
+          const legUv =
+            side === -1
+              ? { frontU: [0.04, 0.25] as [number, number], backU: [0.75, 0.96] as [number, number], vRange: [0.02, 0.72] as [number, number] }
+              : { frontU: [0.25, 0.46] as [number, number], backU: [0.54, 0.75] as [number, number], vRange: [0.02, 0.72] as [number, number] };
 
           const legGeo = createVariableTube(
             legCurve,
@@ -848,14 +1306,14 @@ export default function Mannequin3D({
             26,
             0.0,
             legEnd,
-            true
+            true,
+            legUv
           );
           const legMesh = new THREE.Mesh(legGeo, botMat);
           legMesh.castShadow = true;
           legMesh.receiveShadow = true;
           outfitGroup.add(legMesh);
 
-          // Crisp rolled cuff band when cuffed-above is connected!
           if (bottomHemMode === 'cuffed') {
             const cuffGeo = createVariableTube(
               legCurve,
@@ -864,7 +1322,8 @@ export default function Mannequin3D({
               22,
               0.855,
               0.892,
-              true
+              true,
+              { frontU: legUv.frontU, backU: legUv.backU, vRange: [0.02, 0.09] }
             );
             const cuffMesh = new THREE.Mesh(cuffGeo, trimMat);
             cuffMesh.castShadow = true;
@@ -882,15 +1341,13 @@ export default function Mannequin3D({
       }
     }
 
-    // --- LAYER B & C: MULTI-LAYER STACKED TOPS + OUTERWEAR (From Styling Chain DAG!) ---
+    // --- LAYER B & C: MULTI-LAYER STACKED TOPS + OUTERWEAR (Always parametric UV mesh so fit/layering never clips) ---
     const anyLowerHasHemPeek = upperStack.some(n => n.peekFromAbove.hemPeek);
 
     upperStack.forEach((node, idx) => {
       const item = node.entry.item;
       const isOuterCat = item.category === 'outerwear';
       const layerEase = layerEaseByInstance[node.entry.instanceId];
-      const mat = makeClothMat(item, { isOuter: idx > 0 || isOuterCat, layerDepth: idx });
-      const trimMat = makeClothMat(item, { shade: -15, isOuter: idx > 0 || isOuterCat, layerDepth: idx });
 
       const isTrench = item.garmentType === 'trench';
       const isMoto = item.garmentType === 'jacket';
@@ -901,7 +1358,150 @@ export default function Mannequin3D({
       const isTee = item.garmentType === 'tee';
       const isOpen = node.wearMode === 'layered-open';
 
-      // Determine hemline (honors Full Tuck, French Tuck, Hem Peek, Trench length)
+      // =========================================================================
+      // ACTUAL SCULPTED 3D T-SHIRT MESH (`/models/tshirt.glb` — 19.5k triangles)
+      // Live-morphed to cm body metrics, silhouette ease, full/french tuck & layering!
+      // =========================================================================
+      const tshirtTpl = isTee && !isOpen ? tshirtTemplateRef.current : null;
+      if (tshirtTpl) {
+        const outerAbove = upperStack.slice(idx + 1);
+        const coveredByLongOuter = outerAbove.some(o => o.entry.item.category === 'outerwear' || o.entry.item.garmentType !== 'tee');
+        const hasRealPhoto = isRealGarmentImage(item.textureAtlasUrl) || isRealGarmentImage(item.image);
+        const baseHex = hasRealPhoto && item.aiTagMeta?.dominantHex ? item.aiTagMeta.dominantHex : getColorHex(item.color);
+
+        const silX =
+          item.silhouette === 'oversized' ? 1.12 : item.silhouette === 'relaxed' ? 1.04 : item.silhouette === 'tailored' ? 0.99 : 0.94;
+        const silZ =
+          item.silhouette === 'oversized' ? 1.10 : item.silhouette === 'relaxed' ? 1.03 : item.silhouette === 'tailored' ? 0.98 : 0.93;
+        const layerScale = idx > 0 ? 1.04 + idx * 0.04 : coveredByLongOuter ? 0.94 : 1.0;
+
+        // Keep natural chest/sleeve vertical proportions; adjust untucked hem cleanly by silhouette/hem-peek
+        const baseScaleY = item.silhouette === 'oversized' ? 0.98 : 0.90;
+        const yOff = 1.334 + (node.peekFromAbove.collarPeek ? 0.012 : 0);
+        const zOff = 0.012;
+        const untuckedTargetMinY = node.peekFromAbove.hemPeek
+          ? 0.985
+          : item.silhouette === 'oversized'
+            ? 0.955
+            : item.silhouette === 'relaxed'
+              ? 1.02
+              : 1.075;
+
+        // Clone geometry and apply smooth real-time anatomical vertex morphing (~0.6ms for 10.5k verts)
+        const geo = tshirtTpl.geometry.clone();
+        const posAttr = geo.getAttribute('position') as THREE.BufferAttribute;
+        const arr = posAttr.array as Float32Array;
+        const count = posAttr.count;
+
+        for (let i = 0; i < count; i++) {
+          const i3 = i * 3;
+          let vx = arr[i3];
+          let vy = arr[i3 + 1];
+          let vz = arr[i3 + 2];
+
+          // Blend chest -> waist -> hip horizontal scaling along vertical height of shirt (vy in [-0.352 .. +0.261])
+          const waistBlend = Math.max(0, Math.min(1, (-0.02 - vy) / 0.30));
+          const sx = (chestS * shMod * (1 - waistBlend) + Math.max(waistS, hipS * 0.92) * waistBlend) * silX * layerScale;
+          const sz = (chestS * (1 - waistBlend) + Math.max(waistS, hipS * 0.90) * waistBlend) * silZ * layerScale;
+
+          vx *= sx;
+          vz = vz * sz + zOff;
+          let wy = vy * baseScaleY + yOff;
+
+          // If worn under a blazer/coat/hoodie, smoothly tuck short sleeves inside the outer sleeve so they never poke through
+          if (coveredByLongOuter && Math.abs(vx) > 0.165 * chestS * shMod) {
+            const excess = Math.abs(vx) - 0.165 * chestS * shMod;
+            vx = Math.sign(vx) * (0.165 * chestS * shMod + excess * 0.25);
+            vz *= 0.85;
+          }
+
+          // Real 3D Full Tuck / French Tuck / Hem Length without squashing chest prints or sleeves!
+          if (node.tuckMode === 'full') {
+            if (wy < 1.225) {
+              const t = Math.min(1, (1.225 - wy) / 0.14);
+              // Subtle natural bloused ease just above waistband, tapering cleanly inside trousers at y=1.18
+              const blouse = wy > 1.185 ? 1.0 + Math.sin(((1.225 - wy) / 0.04) * Math.PI) * 0.025 : 1.0 - t * 0.19;
+              vx *= blouse;
+              vz = (vz - zOff) * blouse + zOff;
+              if (wy < 1.145) wy = 1.145 + (wy - 1.145) * 0.08;
+            }
+          } else if (node.tuckMode === 'french') {
+            // Front-center tucks cleanly into the waistband while sides & back drape naturally below
+            const frontWeight =
+              vz > 0.005
+                ? Math.max(0, Math.min(1, (vz - 0.005) / 0.075)) * Math.max(0, Math.min(1, (0.135 - Math.abs(vx)) / 0.075))
+                : 0;
+            if (wy < 1.22 && frontWeight > 0.01) {
+              const t = Math.min(1, (1.22 - wy) / 0.16) * frontWeight;
+              const pinch = 1.0 - t * 0.18;
+              vx *= pinch;
+              vz = (vz - zOff) * pinch + zOff;
+              const tuckedY = wy < 1.145 ? 1.145 + (wy - 1.145) * 0.10 : wy;
+              wy = wy * (1 - frontWeight) + tuckedY * frontWeight;
+            } else if (wy < 1.045) {
+              wy = 1.045 + (wy - 1.045) * 0.35;
+            }
+          } else if (wy < untuckedTargetMinY) {
+            // Smooth hem crop for tailored/fitted untucked tees without distorting upper chest
+            wy = untuckedTargetMinY + (wy - untuckedTargetMinY) * 0.25;
+          }
+
+          arr[i3] = vx;
+          arr[i3 + 1] = wy;
+          arr[i3 + 2] = vz;
+        }
+        posAttr.needsUpdate = true;
+        geo.computeVertexNormals();
+
+        const teeMat = new THREE.MeshPhysicalMaterial({
+          color: baseHex,
+          roughness: 0.88,
+          metalness: 0.01,
+          sheen: 0.32,
+          sheenRoughness: 0.78,
+          sheenColor: new THREE.Color(shadeHex(baseHex, 16)),
+          normalMap: tshirtTpl.normalMap || undefined,
+          normalScale: tshirtTpl.normalScale.clone(),
+          aoMap: tshirtTpl.aoMap || undefined,
+          aoMapIntensity: 0.62,
+          side: THREE.DoubleSide,
+        });
+
+        if (idx > 0) {
+          teeMat.polygonOffset = true;
+          teeMat.polygonOffsetFactor = -2 * idx;
+          teeMat.polygonOffsetUnits = -2 * idx;
+        }
+
+        if (hasRealPhoto) {
+          const applyTeePattern = (loaded: CachedGarmentTextures) => {
+            if (!mountedRef.current || outfitBuildSeqRef.current !== seq) return;
+            const patternTex = loaded.tshirtPatternMap || loaded.map;
+            teeMat.map = patternTex;
+            teeMat.color.set('#FFFFFF');
+            teeMat.needsUpdate = true;
+          };
+          const cached = garmentTextureCacheRef.current.get(getGarmentTextureCacheKey(item));
+          if (cached && cached.tshirtPatternMap) {
+            applyTeePattern(cached);
+          } else {
+            getOrLoadGarmentTextures(item).then(loaded => {
+              if (loaded) applyTeePattern(loaded);
+            });
+          }
+        }
+
+        const teeMesh = new THREE.Mesh(geo, teeMat);
+        teeMesh.castShadow = true;
+        teeMesh.receiveShadow = true;
+        outfitGroup.add(teeMesh);
+        return;
+      }
+
+      const mat = makeClothMat(item, { isOuter: idx > 0 || isOuterCat, layerDepth: idx });
+      const sleeveMat = makeClothMat(item, { isOuter: idx > 0 || isOuterCat, layerDepth: idx, useFabricSwatch: true });
+      const trimMat = makeClothMat(item, { shade: -14, isOuter: idx > 0 || isOuterCat, layerDepth: idx, useFabricSwatch: true });
+
       let minY = isTrench
         ? 0.44
         : isMoto
@@ -919,10 +1519,8 @@ export default function Mannequin3D({
       } else if (node.tuckMode === 'french') {
         minY = 1.132;
       } else if (node.peekFromAbove.hemPeek) {
-        // Base tee peeks cleanly ~4cm below outer knit/sweater hem!
         minY = Math.min(minY, 0.99);
       } else if (idx > 0 && !isOuterCat && anyLowerHasHemPeek) {
-        // Slightly crop outer knit hem so the contrasting base tee hem pops underneath
         minY = Math.max(minY, 1.06);
       }
 
@@ -944,25 +1542,35 @@ export default function Mannequin3D({
           ]
         : upperRings;
 
+      // v2 rectified UV atlas already spans pure interior torso cloth edge-to-edge (zero collar hole / zero streaks)
+      const torsoUv = {
+        frontU: [0.02, 0.48] as [number, number],
+        backU: [0.52, 0.98] as [number, number],
+        vRange: [node.tuckMode === 'full' ? 0.16 : 0.02, 0.98] as [number, number],
+      };
+
       const openFrontRad = isOpen ? (isOuterCat ? 0.62 : 0.48) : 0;
       if (torsoRings.length >= 2) {
-        const torsoMesh = new THREE.Mesh(createAnatomicalLoft(torsoRings, 50, openFrontRad), mat);
+        const torsoMesh = new THREE.Mesh(createAnatomicalLoft(torsoRings, 50, openFrontRad, torsoUv), mat);
         torsoMesh.castShadow = true;
         torsoMesh.receiveShadow = true;
         outfitGroup.add(torsoMesh);
       }
 
-      // Ribbed hem band (for closed hoodies & knits when untucked)
       if ((isHoodie || isKnit) && !isOpen && node.tuckMode !== 'full' && torsoRings[0]) {
         const botR = torsoRings[0];
         const hemBand: LoftRing[] = [
           { ...botR, y: botR.y - 0.022, rx: botR.rx * 0.965, rzFront: botR.rzFront * 0.965, rzBack: botR.rzBack * 0.965 },
           { ...botR, y: botR.y + 0.020, rx: botR.rx * 1.005, rzFront: botR.rzFront * 1.005, rzBack: botR.rzBack * 1.005 },
         ];
-        outfitGroup.add(new THREE.Mesh(createAnatomicalLoft(hemBand, 44, 0), trimMat));
+        outfitGroup.add(
+          new THREE.Mesh(
+            createAnatomicalLoft(hemBand, 44, 0, { frontU: [0.10, 0.40], backU: [0.60, 0.90], vRange: [0.02, 0.09] }),
+            trimMat
+          )
+        );
       }
 
-      // Necklines, collars & lapels (honors collar-peek!)
       const collarBoostY = node.peekFromAbove.collarPeek ? 0.016 : 0;
       if (isOuterCat) {
         const collar = new THREE.Mesh(new THREE.TorusGeometry(0.072 + idx * 0.004, 0.017, 12, 28, Math.PI * 1.48), trimMat);
@@ -994,7 +1602,12 @@ export default function Mannequin3D({
           { y: 1.545, rx: 0.062 + idx * 0.003, rzFront: 0.058 + idx * 0.003, rzBack: 0.060 + idx * 0.003, zOff: -0.004 },
           { y: 1.618 + collarBoostY, rx: 0.055 + idx * 0.003, rzFront: 0.054 + idx * 0.003, rzBack: 0.056 + idx * 0.003, zOff: -0.001 },
         ];
-        outfitGroup.add(new THREE.Mesh(createAnatomicalLoft(turtleRings, 32, 0), trimMat));
+        outfitGroup.add(
+          new THREE.Mesh(
+            createAnatomicalLoft(turtleRings, 32, 0, { frontU: [0.18, 0.32], backU: [0.68, 0.82], vRange: [0.88, 0.98] }),
+            trimMat
+          )
+        );
       } else if (isHoodie) {
         const hood = new THREE.Mesh(new THREE.SphereGeometry(0.118, 26, 20), trimMat);
         hood.scale.set(1.12, 0.72, 0.96);
@@ -1023,17 +1636,20 @@ export default function Mannequin3D({
           outfitGroup.add(placket);
         }
       } else {
-        // Crew tee neckline — visibly raised when collar-peek is enabled!
-        const crew = new THREE.Mesh(
-          new THREE.TorusGeometry(0.059 + idx * 0.002, node.peekFromAbove.collarPeek ? 0.015 : 0.011, 12, 28),
-          node.peekFromAbove.collarPeek ? mat : trimMat
+        // Refined ribbed crew-neck collar band hugging the collarbone smoothly (no thick donut!)
+        const crewRings: LoftRing[] = [
+          { y: 1.546, rx: 0.068 + idx * 0.002, rzFront: 0.063 + idx * 0.002, rzBack: 0.065 + idx * 0.002, zOff: -0.004 },
+          { y: 1.564 + collarBoostY, rx: 0.060 + idx * 0.002, rzFront: 0.056 + idx * 0.002, rzBack: 0.058 + idx * 0.002, zOff: -0.004 },
+          { y: 1.572 + collarBoostY, rx: 0.058 + idx * 0.002, rzFront: 0.055 + idx * 0.002, rzBack: 0.057 + idx * 0.002, zOff: -0.004 },
+        ];
+        const crewMesh = new THREE.Mesh(
+          createAnatomicalLoft(crewRings, 36, 0),
+          node.peekFromAbove.collarPeek ? sleeveMat : trimMat
         );
-        crew.rotation.x = Math.PI / 2;
-        crew.position.set(0, 1.560 + collarBoostY, 0);
-        outfitGroup.add(crew);
+        crewMesh.castShadow = true;
+        outfitGroup.add(crewMesh);
       }
 
-      // Sleeves: render for outermost layer, OR inner cuff peek when outer sleeves are pushed/rolled!
       const isTopMostLayer = idx === upperStack.length - 1;
       const outerAbove = upperStack.slice(idx + 1);
       const coveredByLongOuter = outerAbove.some(o => o.entry.item.category === 'outerwear' || o.entry.item.garmentType !== 'tee');
@@ -1053,36 +1669,56 @@ export default function Mannequin3D({
           node.modifiers.includes('sleeves-pushed') ||
           (idx > 0 && upperStack[idx - 1]?.peekFromAbove.cuffPeek);
 
-        const sleeveEnd = isShort ? 0.38 : isRolledSelf ? 0.80 : isOuterCat ? 0.945 : 0.94;
+        const sleeveEnd = isShort ? 0.435 : isRolledSelf ? 0.81 : isOuterCat ? 0.95 : 0.945;
         const sleeveStart = !isTopMostLayer && outerHasRolledOrPeek ? 0.72 : 0;
 
         ([-1, 1] as const).forEach(side => {
-          const armCurve = getArmCurve(side);
+          const slvCurve = getSleeveCurve(side);
           const sleeveRadius = (t: number) => {
-            const base = (isOuterCat ? 0.055 : 0.049) - t * 0.017 + layerEase * 0.50;
-            const elbowCrease = Math.sin(t * 14) * 0.0018;
+            if (isShort) {
+              // Smooth shoulder-seam integration tapering into a relaxed, naturally draped T-shirt sleeve opening
+              if (t < 0.14) {
+                const u = t / 0.14;
+                return 0.040 + u * 0.011 + layerEase * 0.36;
+              }
+              const u = Math.min(1, (t - 0.14) / Math.max(0.01, sleeveEnd - 0.14));
+              return (0.051 - u * 0.004 + layerEase * 0.44) + Math.sin(u * Math.PI) * 0.0018;
+            }
+            if (t < 0.14) {
+              const u = t / 0.14;
+              return (isOuterCat ? 0.044 : 0.040) + u * 0.012 + layerEase * 0.38;
+            }
+            const base = (isOuterCat ? 0.056 : 0.050) - (t - 0.14) * 0.019 + layerEase * 0.48;
+            const elbowCrease = Math.sin(t * 14) * 0.0015;
             return base + elbowCrease;
           };
+
           const sleeveMesh = new THREE.Mesh(
-            createVariableTube(armCurve, sleeveRadius, 26, 22, sleeveStart, sleeveEnd, true),
-            mat
+            createVariableTube(slvCurve, sleeveRadius, 28, 24, sleeveStart, sleeveEnd, true),
+            sleeveMat
           );
           sleeveMesh.castShadow = true;
           sleeveMesh.receiveShadow = true;
           outfitGroup.add(sleeveMesh);
 
-          if (sleeveStart === 0) {
-            const shCap = new THREE.Mesh(
-              new THREE.SphereGeometry((isOuterCat ? 0.056 : 0.050) + layerEase * 0.45, 20, 16),
-              mat
+          if (isShort) {
+            // Subtle crisp double-stitched tee sleeve hem edge
+            const teeHem = new THREE.Mesh(
+              createVariableTube(
+                slvCurve,
+                () => 0.0475 + layerEase * 0.44,
+                4,
+                22,
+                sleeveEnd - 0.022,
+                sleeveEnd + 0.003,
+                true
+              ),
+              trimMat
             );
-            shCap.position.copy(armCurve.getPointAt(0)).add(new THREE.Vector3(side * (isOuterCat ? 0.008 : 0), isOuterCat ? 0.006 : 0, 0));
-            outfitGroup.add(shCap);
-          }
-
-          if (!isShort) {
+            outfitGroup.add(teeHem);
+          } else {
             const cuffMesh = new THREE.Mesh(
-              createVariableTube(armCurve, () => 0.030 + layerEase * 0.38, 6, 20, sleeveEnd - 0.055, sleeveEnd + 0.01, true),
+              createVariableTube(slvCurve, () => 0.030 + layerEase * 0.38, 6, 20, sleeveEnd - 0.055, sleeveEnd + 0.01, true),
               trimMat
             );
             outfitGroup.add(cuffMesh);
@@ -1091,23 +1727,24 @@ export default function Mannequin3D({
       }
     });
 
-    // --- LAYER C2: DRAPED OVER SHOULDERS (Sculpted editorial knit/shirt shoulder drape!) ---
+    // --- LAYER C2: DRAPED OVER SHOULDERS ---
     graph.drapedLayers.forEach((node, dIdx) => {
       const item = node.entry.item;
-      const drapeMat = makeClothMat(item, { isOuter: true, layerDepth: upperStack.length + dIdx + 1 });
-      const trimMat = makeClothMat(item, { shade: -14, isOuter: true, layerDepth: upperStack.length + dIdx + 1 });
+      const drapeMat = makeClothMat(item, { isOuter: true, layerDepth: upperStack.length + dIdx + 1, useFabricSwatch: true });
+      const trimMat = makeClothMat(item, { shade: -14, isOuter: true, layerDepth: upperStack.length + dIdx + 1, useFabricSwatch: true });
       const dEase = topMostEase + 0.022 + dIdx * 0.012;
 
-      // Back & shoulder cape wrap (open across front chest)
       const capeRings = buildTorsoRings(dEase, dEase, dEase + 0.010, 1.34, 1.565);
       if (capeRings.length >= 2) {
-        const capeMesh = new THREE.Mesh(createAnatomicalLoft(capeRings, 44, 1.55), drapeMat);
+        const capeMesh = new THREE.Mesh(
+          createAnatomicalLoft(capeRings, 44, 1.55, { frontU: [0.10, 0.40], backU: [0.60, 0.90], vRange: [0.55, 0.98] }),
+          drapeMat
+        );
         capeMesh.castShadow = true;
         capeMesh.receiveShadow = true;
         outfitGroup.add(capeMesh);
       }
 
-      // Draped sleeves sweeping forward over shoulders onto upper chest
       const knotted = node.modifiers.includes('knotted-front');
       ([-1, 1] as const).forEach(side => {
         const sleeveCurve = new THREE.CatmullRomCurve3([
@@ -1133,11 +1770,11 @@ export default function Mannequin3D({
       }
     });
 
-    // --- LAYER C3: TIED AT WAIST (Sculpted waist wrap + hanging sleeve tails!) ---
+    // --- LAYER C3: TIED AT WAIST ---
     graph.waistTiedLayers.forEach((node, wIdx) => {
       const item = node.entry.item;
-      const tieMat = makeClothMat(item, { isOuter: true, layerDepth: upperStack.length + wIdx + 2 });
-      const trimMat = makeClothMat(item, { shade: -14, isOuter: true, layerDepth: upperStack.length + wIdx + 2 });
+      const tieMat = makeClothMat(item, { isOuter: true, layerDepth: upperStack.length + wIdx + 2, useFabricSwatch: true });
+      const trimMat = makeClothMat(item, { shade: -14, isOuter: true, layerDepth: upperStack.length + wIdx + 2, useFabricSwatch: true });
       const wEase = Math.max(topMostEase, 0.018) + 0.016 + wIdx * 0.012;
 
       const wrap = new THREE.Mesh(new THREE.TorusGeometry(0.142 * waistS + wEase, 0.030, 14, 42), tieMat);
@@ -1167,7 +1804,7 @@ export default function Mannequin3D({
       });
     });
 
-    // --- LAYER D: SCULPTED STUDIO FOOTWEAR ---
+    // --- LAYER D: SCULPTED STUDIO FOOTWEAR (Supports direct 1:1 .GLB rigid anchoring!) ---
     if (shoeEntry) {
       const shoeMat = makeClothMat(shoeEntry.item);
       const soleMat = new THREE.MeshStandardMaterial({
@@ -1205,35 +1842,76 @@ export default function Mannequin3D({
         shoeGrp.add(sole);
 
         outfitGroup.add(shoeGrp);
+
+        if (shoeEntry.item.model3dUrl) {
+          mountRigidGlbAtAnchor(shoeEntry.item, shoeGrp, {
+            targetMaxDim: isBoot ? 0.26 : 0.23,
+            anchorPos: new THREE.Vector3(ankle.x, 0.036, ankle.z + 0.035),
+            rotation: new THREE.Euler(0, side * 0.08, 0),
+            alignBottom: true,
+            mirrorX: side === -1,
+          });
+        }
       });
     }
 
-    // --- LAYER E: SCULPTED ACCESSORIES ---
+    // --- LAYER E: SCULPTED ACCESSORIES (Supports direct 1:1 .GLB for bags, hats, shades & belts!) ---
     accEntries.forEach(acc => {
       const mat = makeClothMat(acc.item);
-      if (acc.item.garmentType === 'sunglasses') {
+      if (isHatItem(acc.item)) {
+        const hatGrp = new THREE.Group();
+        const crown = new THREE.Mesh(new THREE.CylinderGeometry(0.074, 0.082, 0.092, 28), mat);
+        crown.position.set(0, 1.885, 0.002);
+        crown.castShadow = true;
+        hatGrp.add(crown);
+        const brim = new THREE.Mesh(new THREE.CylinderGeometry(0.135, 0.142, 0.010, 32), mat);
+        brim.position.set(0, 1.842, 0.005);
+        brim.castShadow = true;
+        hatGrp.add(brim);
+        outfitGroup.add(hatGrp);
+
+        if (acc.item.model3dUrl) {
+          mountRigidGlbAtAnchor(acc.item, hatGrp, {
+            targetMaxDim: 0.23,
+            anchorPos: new THREE.Vector3(0, 1.835, 0.002),
+            alignBottom: true,
+          });
+        }
+      } else if (acc.item.garmentType === 'sunglasses') {
+        const shadesGrp = new THREE.Group();
         const lensMat = new THREE.MeshPhysicalMaterial({ color: getColorHex(acc.item.color), roughness: 0.08, metalness: 0.4, clearcoat: 1.0 });
         ([-1, 1] as const).forEach(side => {
           const lens = new THREE.Mesh(new THREE.BoxGeometry(0.052, 0.030, 0.012), lensMat);
           lens.position.set(side * 0.035, 1.762, 0.096);
           lens.rotation.y = side * -0.15;
-          outfitGroup.add(lens);
+          shadesGrp.add(lens);
 
           const temple = new THREE.Mesh(new THREE.BoxGeometry(0.007, 0.009, 0.095), mat);
           temple.position.set(side * 0.068, 1.764, 0.046);
-          outfitGroup.add(temple);
+          shadesGrp.add(temple);
         });
         const bridge = new THREE.Mesh(new THREE.BoxGeometry(0.022, 0.008, 0.012), mat);
         bridge.position.set(0, 1.768, 0.098);
-        outfitGroup.add(bridge);
+        shadesGrp.add(bridge);
+        outfitGroup.add(shadesGrp);
+
+        if (acc.item.model3dUrl) {
+          mountRigidGlbAtAnchor(acc.item, shadesGrp, {
+            targetMaxDim: 0.15,
+            anchorPos: new THREE.Vector3(0, 1.762, 0.082),
+          });
+        }
       } else if (acc.item.garmentType === 'bag') {
         const isCrossbody = graph.bagModes[acc.instanceId] === 'crossbody';
+        const bagGrp = new THREE.Group();
+
         if (isCrossbody) {
+          const anchor = new THREE.Vector3(0.185 * hipS + 0.02, 0.99, 0.045);
           const bag = new THREE.Mesh(new THREE.BoxGeometry(0.165, 0.145, 0.068), mat);
-          bag.position.set(0.185 * hipS + 0.02, 0.99, 0.045);
+          bag.position.copy(anchor);
           bag.rotation.y = 0.25;
           bag.castShadow = true;
-          outfitGroup.add(bag);
+          bagGrp.add(bag);
 
           const strapCurve = new THREE.CatmullRomCurve3([
             new THREE.Vector3(-0.125 * chestS, 1.515, 0.03 + topMostEase),
@@ -1241,17 +1919,36 @@ export default function Mannequin3D({
             new THREE.Vector3(0.165 * hipS + 0.02, 1.05, 0.065),
           ]);
           outfitGroup.add(new THREE.Mesh(createVariableTube(strapCurve, () => 0.0085, 20, 10, 0, 1, false), mat));
+          outfitGroup.add(bagGrp);
+
+          if (acc.item.model3dUrl) {
+            mountRigidGlbAtAnchor(acc.item, bagGrp, {
+              targetMaxDim: 0.21,
+              anchorPos: anchor,
+              rotation: new THREE.Euler(0, 0.25, 0),
+            });
+          }
         } else {
           const wrist = getArmCurve(1).getPointAt(1);
+          const anchor = new THREE.Vector3(wrist.x + 0.032, wrist.y - 0.145, wrist.z + 0.014);
           const bag = new THREE.Mesh(new THREE.BoxGeometry(0.185, 0.165, 0.072), mat);
-          bag.position.set(wrist.x + 0.032, wrist.y - 0.145, wrist.z + 0.014);
+          bag.position.copy(anchor);
           bag.castShadow = true;
-          outfitGroup.add(bag);
+          bagGrp.add(bag);
           const handle = new THREE.Mesh(new THREE.TorusGeometry(0.046, 0.007, 8, 20, Math.PI), mat);
           handle.position.set(wrist.x + 0.032, wrist.y - 0.062, wrist.z + 0.014);
-          outfitGroup.add(handle);
+          bagGrp.add(handle);
+          outfitGroup.add(bagGrp);
+
+          if (acc.item.model3dUrl) {
+            mountRigidGlbAtAnchor(acc.item, bagGrp, {
+              targetMaxDim: 0.24,
+              anchorPos: anchor,
+            });
+          }
         }
       } else if (acc.item.garmentType === 'belt') {
+        const beltGrp = new THREE.Group();
         const targetInfo = graph.beltTargets[acc.instanceId];
         const targetEase =
           targetInfo && targetInfo.targetCategory !== 'bottoms'
@@ -1265,18 +1962,35 @@ export default function Mannequin3D({
         belt.rotation.x = Math.PI / 2;
         belt.scale.set(1.06, 0.76, 1);
         belt.position.set(0, 1.165, 0.008);
-        outfitGroup.add(belt);
+        beltGrp.add(belt);
         const buckle = new THREE.Mesh(
           new THREE.BoxGeometry(0.034, 0.028, 0.012),
           new THREE.MeshStandardMaterial({ color: '#D4AF37', metalness: 0.85, roughness: 0.22 })
         );
         buckle.position.set(0, 1.165, 0.106 * waistS + targetEase);
-        outfitGroup.add(buckle);
+        beltGrp.add(buckle);
+        outfitGroup.add(beltGrp);
+
+        if (acc.item.model3dUrl) {
+          mountRigidGlbAtAnchor(acc.item, beltGrp, {
+            targetMaxDim: (0.134 * waistS + targetEase) * 2.18,
+            anchorPos: new THREE.Vector3(0, 1.165, 0.008),
+          });
+        }
+      } else if (acc.item.model3dUrl) {
+        // Generic custom 3D accessory anchored near right hand/shoulder
+        const wrist = getArmCurve(1).getPointAt(1);
+        const placeholder = new THREE.Group();
+        outfitGroup.add(placeholder);
+        mountRigidGlbAtAnchor(acc.item, placeholder, {
+          targetMaxDim: 0.18,
+          anchorPos: new THREE.Vector3(wrist.x + 0.03, wrist.y - 0.12, wrist.z + 0.015),
+        });
       }
     });
 
     outfitGroup.scale.set(1, heightS, 1);
-  }, [chainedEntries, connections, userProfile, finish, customGlbName]);
+  }, [chainedEntries, connections, userProfile, finish, customGlbName, tshirtModelReady]);
 
   const snapCamera = (view: 'front' | '3/4' | 'side' | 'back') => {
     setCameraView(view);
@@ -1309,6 +2023,16 @@ export default function Mannequin3D({
         <div className="pointer-events-none inline-flex items-center gap-1.5 bg-obsidian/90 text-white px-2.5 py-1 font-mono text-[10px] uppercase tracking-widest">
           <span className="w-2 h-2 rounded-full bg-vermilion inline-block" />
           {customGlbName ? `CUSTOM 3D: ${customGlbName}` : `STUDIO MANNEQUIN (${userProfile.bodyShape})`}
+          {realPhotoCount > 0 && !customGlbName && (
+            <span className="ml-1 px-1.5 py-0.5 bg-jade text-white text-[8px] font-bold">
+              {realPhotoCount} REAL UV
+            </span>
+          )}
+          {rigidGlbCount > 0 && !customGlbName && (
+            <span className="ml-0.5 px-1.5 py-0.5 bg-vermilion text-white text-[8px] font-bold">
+              {rigidGlbCount} .GLB
+            </span>
+          )}
         </div>
         <div className="flex flex-wrap items-center gap-1">
           <span className="pointer-events-none font-mono text-[9px] bg-white/85 backdrop-blur px-2 py-1 border border-obsidian/15 text-obsidian">
@@ -1487,6 +2211,7 @@ export default function Mannequin3D({
               {chainedEntries.map(e => {
                 const fit = itemFits[e.instanceId];
                 const dot = fit?.status === 'tight' ? 'bg-crimson' : fit?.status === 'loose' ? 'bg-amberpop' : 'bg-jade';
+                const hasPhoto = isRealGarmentImage(e.item.textureAtlasUrl) || isRealGarmentImage(e.item.image);
                 return (
                   <span
                     key={e.instanceId}
@@ -1494,6 +2219,10 @@ export default function Mannequin3D({
                   >
                     <span className={`w-1.5 h-1.5 rounded-full ${dot}`} />
                     <span className="truncate max-w-[125px] font-medium">{e.item.name}</span>
+                    {hasPhoto && <span className="text-[8px] px-1 bg-jade/15 text-jade font-bold">UV</span>}
+                    {e.item.model3dUrl && (e.item.category === 'shoes' || e.item.category === 'accessories') && (
+                      <span className="text-[8px] px-1 bg-vermilion/15 text-vermilion font-bold">GLB</span>
+                    )}
                     <span className="text-neutral-400">({e.selectedSize})</span>
                     <button
                       type="button"

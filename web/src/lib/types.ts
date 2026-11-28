@@ -84,6 +84,13 @@ export interface ClothingItem {
   purchasedViaPlatform: boolean;
   listedForSale: boolean;
   image: string;
+  backImage?: string;
+  sideImage?: string;
+  textureAtlasUrl?: string;
+  bumpMapUrl?: string;
+  fabricSwatchUrl?: string;
+  textureAtlasVersion?: number;
+  model3dUrl?: string;
   aiTagMeta?: {
     deepFashionClass: string;
     confidence: number;
@@ -290,7 +297,35 @@ export interface SegmentResponse {
   dominantHex: string;
   suggestedSilhouette: GarmentSilhouette;
   confidence: number;
+  width?: number;
+  height?: number;
   stages: { name: string; status: string; detail: string }[];
+}
+
+export interface TexturePrepResponse {
+  engine: string;
+  textureAtlasUrl: string;
+  bumpMapUrl: string;
+  fabricSwatchUrl?: string;
+  fabricBumpUrl?: string;
+  dominantHex?: string;
+  sleeveHex?: string;
+  atlasWidth: number;
+  atlasHeight: number;
+  hasBackView: boolean;
+  atlasVersion?: number;
+}
+
+export interface Reconstruct3DResponse {
+  available: boolean;
+  status: 'ok' | 'unavailable' | 'fallback';
+  engine: string;
+  model3dUrl: string | null;
+  glbBase64?: string | null;
+  triangleCount?: number | null;
+  textureSize?: number | null;
+  builderVersion?: number;
+  message: string;
 }
 
 export interface VtonResponse {

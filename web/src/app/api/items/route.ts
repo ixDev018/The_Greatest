@@ -1,10 +1,16 @@
 import { NextResponse } from 'next/server';
-import { getItemById, getUserById, upsertItem } from '@/lib/db';
+import { deleteItemById, getItemById, getUserById, upsertItem } from '@/lib/db';
 import { createGarmentSVG } from '@/lib/svg-studio';
 import type { ClothingItem, GarmentCategory, GarmentSilhouette, GarmentVibe } from '@/lib/types';
 
 function makeId(prefix: string) {
   return `${prefix}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+}
+
+function optionalString(val: unknown): string | undefined {
+  if (typeof val !== 'string') return undefined;
+  const trimmed = val.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
 }
 
 export async function POST(req: Request) {
@@ -52,7 +58,14 @@ export async function POST(req: Request) {
         returnIssueNote: '',
         purchasedViaPlatform: false,
         listedForSale: false,
-        image: body.image || createGarmentSVG(garmentType, color, silhouette),
+        image: optionalString(body.image) || createGarmentSVG(garmentType, color, silhouette),
+        backImage: optionalString(body.backImage),
+        sideImage: optionalString(body.sideImage),
+        textureAtlasUrl: optionalString(body.textureAtlasUrl),
+        bumpMapUrl: optionalString(body.bumpMapUrl),
+        fabricSwatchUrl: optionalString(body.fabricSwatchUrl),
+        textureAtlasVersion: optionalString(body.textureAtlasUrl) ? Number(body.textureAtlasVersion) || 3 : undefined,
+        model3dUrl: optionalString(body.model3dUrl),
         aiTagMeta: body.aiTagMeta,
       };
       upsertItem(item, true);
@@ -63,6 +76,26 @@ export async function POST(req: Request) {
       const sourceItem = getItemById(body.itemId);
       const user = getUserById(body.userId || 'u1');
       if (!sourceItem || !user) return NextResponse.json({ error: 'Item or user not found' }, { status: 404 });
+
+      // Optionally enrich source item too if seller attached new real photos/3D assets when listing
+      const frontOverride = optionalString(body.image);
+      const backOverride = optionalString(body.backImage);
+      const sideOverride = optionalString(body.sideImage);
+      const atlasOverride = optionalString(body.textureAtlasUrl);
+      const bumpOverride = optionalString(body.bumpMapUrl);
+      const swatchOverride = optionalString(body.fabricSwatchUrl);
+      const model3dOverride = optionalString(body.model3dUrl);
+
+      if (frontOverride) sourceItem.image = frontOverride;
+      if (backOverride) sourceItem.backImage = backOverride;
+      if (sideOverride) sourceItem.sideImage = sideOverride;
+      if (atlasOverride) {
+        sourceItem.textureAtlasUrl = atlasOverride;
+        sourceItem.textureAtlasVersion = Number(body.textureAtlasVersion) || 3;
+      }
+      if (bumpOverride) sourceItem.bumpMapUrl = bumpOverride;
+      if (swatchOverride) sourceItem.fabricSwatchUrl = swatchOverride;
+      if (model3dOverride) sourceItem.model3dUrl = model3dOverride;
 
       sourceItem.listedForSale = true;
       upsertItem(sourceItem);
@@ -128,7 +161,15 @@ export async function POST(req: Request) {
         returnIssueNote: predictedReturnRate >= 20 ? '0% stretch on fitted silhouette elevates return risk.' : '',
         purchasedViaPlatform: false,
         listedForSale: false,
-        image: body.image || createGarmentSVG(garmentType, color, silhouette),
+        image: optionalString(body.image) || createGarmentSVG(garmentType, color, silhouette),
+        backImage: optionalString(body.backImage),
+        sideImage: optionalString(body.sideImage),
+        textureAtlasUrl: optionalString(body.textureAtlasUrl),
+        bumpMapUrl: optionalString(body.bumpMapUrl),
+        fabricSwatchUrl: optionalString(body.fabricSwatchUrl),
+        textureAtlasVersion: optionalString(body.textureAtlasUrl) ? Number(body.textureAtlasVersion) || 3 : undefined,
+        model3dUrl: optionalString(body.model3dUrl),
+        aiTagMeta: body.aiTagMeta,
       };
       upsertItem(item, true);
       return NextResponse.json({ item });
@@ -150,9 +191,35 @@ export async function PATCH(req: Request) {
       item.boosted = !item.boosted;
     } else if (body.action === 'adjust_stock') {
       item.stock = Math.max(0, (Number(item.stock) || 0) + Number(body.delta || 0));
+    } else if (body.action === 'update_media') {
+      if (body.image !== undefined) item.image = optionalString(body.image) || item.image;
+      if (body.backImage !== undefined) item.backImage = optionalString(body.backImage);
+      if (body.sideImage !== undefined) item.sideImage = optionalString(body.sideImage);
+      if (body.textureAtlasUrl !== undefined) {
+        item.textureAtlasUrl = optionalString(body.textureAtlasUrl);
+        item.textureAtlasVersion = Number(body.textureAtlasVersion) || 3;
+      }
+      if (body.bumpMapUrl !== undefined) item.bumpMapUrl = optionalString(body.bumpMapUrl);
+      if (body.fabricSwatchUrl !== undefined) item.fabricSwatchUrl = optionalString(body.fabricSwatchUrl);
+      if (body.model3dUrl !== undefined) item.model3dUrl = optionalString(body.model3dUrl);
+      if (body.aiTagMeta !== undefined) item.aiTagMeta = body.aiTagMeta;
     }
     upsertItem(item);
     return NextResponse.json({ item });
+  } catch (err) {
+    return NextResponse.json({ error: String(err) }, { status: 500 });
+  }
+}
+
+export async function DELETE(req: Request) {
+  try {
+    const { searchParams } = new URL(req.url);
+    const itemId = searchParams.get('itemId');
+    if (!itemId) return NextResponse.json({ error: 'itemId required' }, { status: 400 });
+    const existing = getItemById(itemId);
+    if (!existing) return NextResponse.json({ error: 'Item not found' }, { status: 404 });
+    deleteItemById(itemId);
+    return NextResponse.json({ deleted: itemId });
   } catch (err) {
     return NextResponse.json({ error: String(err) }, { status: 500 });
   }
