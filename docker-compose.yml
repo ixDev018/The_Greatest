@@ -1,0 +1,51 @@
+services:
+  ml-service:
+    build:
+      context: ./ml-service
+      dockerfile: Dockerfile
+    container_name: greatest-ml
+    restart: unless-stopped
+    command: ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./ml-service/main.py:/app/main.py
+      - ./ml-service/pipelines:/app/pipelines
+    environment:
+      CORS_ORIGINS: http://localhost:3000,http://127.0.0.1:3000
+      USE_REMBG: ${USE_REMBG:-false}
+      REPLICATE_API_TOKEN: ${REPLICATE_API_TOKEN:-}
+      HF_TOKEN: ${HF_TOKEN:-}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  web:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+    container_name: greatest-web
+    restart: unless-stopped
+    command: ["npx", "next", "dev", "-p", "3000", "-H", "0.0.0.0"]
+    ports:
+      - "3000:3000"
+    depends_on:
+      ml-service:
+        condition: service_healthy
+    environment:
+      NODE_ENV: development
+      WATCHPACK_POLLING: "true"
+      ML_SERVICE_URL: http://ml-service:8000
+      SQLITE_DB_PATH: /app/data/the-greatest.db
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+    volumes:
+      - ./web/src:/app/src
+      - ./web/data:/app/data
+      - ./web/next.config.ts:/app/next.config.ts
+      - ./web/tailwind.config.ts:/app/tailwind.config.ts
+      - ./web/postcss.config.mjs:/app/postcss.config.mjs
