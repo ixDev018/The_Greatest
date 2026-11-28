@@ -24,6 +24,7 @@ import FlatlayConnectorLayer, { type DraftWireState } from './FlatlayConnectorLa
 import { COLOR_PALETTE } from '@/lib/svg-studio';
 import {
   computeStylingGraphSummary,
+  getConnectedInstanceIds,
   RELATION_CATALOG,
   type PortSide,
 } from '@/lib/styling-graph';
@@ -212,6 +213,10 @@ export default function CanvasStudio({
 
   const graphSummary = useMemo(
     () => computeStylingGraphSummary(canvasEntries, connections),
+    [canvasEntries, connections]
+  );
+  const connectedIds = useMemo(
+    () => getConnectedInstanceIds(canvasEntries, connections),
     [canvasEntries, connections]
   );
 
@@ -983,9 +988,12 @@ export default function CanvasStudio({
               <Mannequin3D
                 entries={canvasEntries}
                 connections={connections}
+                occasion={occasion}
                 userProfile={user.profile}
                 itemFits={evalResult.layers.physicalFit.itemFits}
                 onRemoveItem={onRemoveItem}
+                onOpen2dFlatlay={() => setViewMode('2d')}
+                onAutoWire={onAutoWire}
               />
             )}
 
@@ -1016,7 +1024,7 @@ export default function CanvasStudio({
                   className="absolute top-3 left-3 z-20 flex flex-wrap items-center gap-1.5"
                 >
                   <span className="bg-white/95 backdrop-blur border border-obsidian/20 px-2 py-1 font-mono text-[10px] uppercase tracking-[0.16em] text-obsidian">
-                    2D FLATLAY • {canvasEntries.length} PIECE{canvasEntries.length === 1 ? '' : 'S'} • {connections.length} LINK{connections.length === 1 ? '' : 'S'}
+                    2D FLATLAY • {connectedIds.size}/{canvasEntries.length} IN 3D • {connections.length} LINK{connections.length === 1 ? '' : 'S'}
                   </span>
                   <div className="inline-flex bg-white/95 backdrop-blur border border-obsidian/25 p-0.5 shadow-sm">
                     <button
@@ -1182,6 +1190,7 @@ export default function CanvasStudio({
                       const fit = evalResult.layers.physicalFit.itemFits[entry.instanceId];
                       const sizes = entry.item.sizeChart ? Object.keys(entry.item.sizeChart) : null;
                       const layerBadge = graphSummary.cardBadges[entry.instanceId];
+                      const isChained = connectedIds.has(entry.instanceId);
                       const isChainOrigin = chainFromId === entry.instanceId;
                       const isSnapTarget = draftWire?.hoverTargetId === entry.instanceId;
                       const isLinkedToActive = Boolean(
@@ -1219,7 +1228,9 @@ export default function CanvasStudio({
                                   ? 'border-2 border-vermilion shadow-lg'
                                   : isLinkedToActive
                                     ? 'border-obsidian shadow-md ring-2 ring-obsidian/15'
-                                    : 'border-obsidian/15 group-hover:border-obsidian group-hover:shadow-md'
+                                    : isChained
+                                      ? 'border-obsidian/25 group-hover:border-obsidian group-hover:shadow-md'
+                                      : 'border-dashed border-obsidian/35 bg-white/75 group-hover:border-obsidian group-hover:shadow-md'
                             }`}
                           >
                             {/* 4 Magnetic Chain Anchor Ports (Drag from any dot to connect!) */}
@@ -1284,15 +1295,24 @@ export default function CanvasStudio({
                                 <span className="px-1 py-0.5 bg-obsidian text-white">
                                   {entry.item.source === 'wardrobe' ? 'OWNED' : `$${entry.item.price}`}
                                 </span>
-                                {layerBadge && (
+                                {isChained ? (
+                                  layerBadge && (
+                                    <span
+                                      className={`px-1 py-0.5 font-bold ${
+                                        layerBadge.startsWith('L') || layerBadge === 'DRAPED' || layerBadge === 'TIED WAIST'
+                                          ? 'bg-vermilion/12 text-vermilion'
+                                          : 'bg-alabaster text-neutral-600'
+                                      }`}
+                                    >
+                                      {layerBadge}
+                                    </span>
+                                  )
+                                ) : (
                                   <span
-                                    className={`px-1 py-0.5 font-bold ${
-                                      layerBadge.startsWith('L') || layerBadge === 'DRAPED' || layerBadge === 'TIED WAIST'
-                                        ? 'bg-vermilion/12 text-vermilion'
-                                        : 'bg-alabaster text-neutral-600'
-                                    }`}
+                                    title="Not connected in a chain — hidden on 3D Mannequin until linked"
+                                    className="px-1 py-0.5 border border-dashed border-neutral-400 text-neutral-500"
                                   >
-                                    {layerBadge}
+                                    OFF 3D
                                   </span>
                                 )}
                               </div>

@@ -1,11 +1,11 @@
 'use client';
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
-import { Maximize2, Minimize2, Upload } from 'lucide-react';
+import { RGBELoader } from 'three/examples/jsm/loaders/RGBELoader.js';
+import { Link2, Maximize2, Minimize2, Sparkles, Sun, Upload } from 'lucide-react';
 import { getColorHex, shadeHex } from '@/lib/svg-studio';
 import {
   createAnatomicalLoft,
@@ -16,15 +16,19 @@ import {
   getFabricBumpTexture,
   type LoftRing,
 } from '@/lib/mannequin-geometry';
-import { computeStylingGraphSummary } from '@/lib/styling-graph';
+import { createOccasionHdriTexture, getOccasionHdriConfig } from '@/lib/occasion-hdri';
+import { computeStylingGraphSummary, getConnectedInstanceIds } from '@/lib/styling-graph';
 import type { CanvasEntry, ClothingItem, GarmentFitResult, StylingConnection, UserProfile } from '@/lib/types';
 
 interface Mannequin3DProps {
   entries: Array<CanvasEntry & { item: ClothingItem }>;
   connections?: StylingConnection[];
+  occasion?: string;
   userProfile: UserProfile;
   itemFits: Record<string, GarmentFitResult>;
   onRemoveItem: (instanceId: string) => void;
+  onOpen2dFlatlay?: () => void;
+  onAutoWire?: () => void;
 }
 
 type MannequinFinish = 'bisque' | 'natural' | 'obsidian';
@@ -59,7 +63,30 @@ function disposeGroup(group: THREE.Group) {
  * - Procedural fabric weave bump textures (wool, denim, knit, cotton, satin, leather)
  * - Optional custom .GLB/.GLTF mannequin loader for Blender/CLO3D studio avatars
  */
-export default function Mannequin3D({ entries, connections = [], userProfile, itemFits, onRemoveItem }: Mannequin3DProps) {
+export default function Mannequin3D({
+  entries,
+  connections = [],
+  occasion = 'work',
+  userProfile,
+  itemFits,
+  onRemoveItem,
+  onOpen2dFlatlay,
+  onAutoWire,
+}: Mannequin3DProps) {
+  const connectedIds = useMemo(
+    () => getConnectedInstanceIds(entries, connections),
+    [entries, connections]
+  );
+  const chainedEntries = useMemo(
+    () => entries.filter(e => connectedIds.has(e.instanceId)),
+    [entries, connectedIds]
+  );
+  const unchainedEntries = useMemo(
+    () => entries.filter(e => !connectedIds.has(e.instanceId)),
+    [entries, connectedIds]
+  );
+  const hdriConfig = useMemo(() => getOccasionHdriConfig(occasion), [occasion]);
+
   const mountRef = useRef<HTMLDivElement | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
@@ -68,11 +95,34 @@ export default function Mannequin3D({ entries, connections = [], userProfile, it
   const customGlbGroupRef = useRef<THREE.Group | null>(null);
   const autoRotateRef = useRef<boolean>(false);
 
+  const sceneRigRef = useRef<{
+    scene: THREE.Scene;
+    renderer: THREE.WebGLRenderer;
+    pmrem: THREE.PMREMGenerator;
+    hemi: THREE.HemisphereLight;
+    keyLight: THREE.DirectionalLight;
+    fillLight: THREE.DirectionalLight;
+    rimLight: THREE.DirectionalLight;
+    solidFloorMesh: THREE.Mesh;
+    floorMat: THREE.MeshStandardMaterial;
+    shadowFloorMesh: THREE.Mesh;
+    shadowFloorMat: THREE.ShadowMaterial;
+    pedestalMat: THREE.MeshStandardMaterial;
+    ringMat: THREE.MeshBasicMaterial;
+    hdriCache: Map<string, { envRT: THREE.WebGLRenderTarget; rawTex: THREE.DataTexture; isPhoto: boolean }>;
+    customHdri: { envRT: THREE.WebGLRenderTarget; rawTex: THREE.DataTexture } | null;
+  } | null>(null);
+  const hdriReqSeqRef = useRef(0);
+
   const [autoRotate, setAutoRotate] = useState(false);
   const [cameraView, setCameraView] = useState<'front' | '3/4' | 'side' | 'back'>('3/4');
   const [finish, setFinish] = useState<MannequinFinish>('bisque');
   const [expanded, setExpanded] = useState(false);
+  const [backdropMode, setBackdropMode] = useState<'bokeh' | 'sharp' | 'solid'>('bokeh');
+  const [hdriLoading, setHdriLoading] = useState(false);
   const [customGlbName, setCustomGlbName] = useState<string | null>(null);
+  const [customHdriName, setCustomHdriName] = useState<string | null>(null);
+  const [sceneReadyTick, setSceneReadyTick] = useState(0);
 
   useEffect(() => {
     autoRotateRef.current = autoRotate;
@@ -115,13 +165,11 @@ export default function Mannequin3D({ entries, connections = [], userProfile, it
     container.innerHTML = '';
     container.appendChild(renderer.domElement);
 
-    // Photo-real studio softbox reflections using built-in RoomEnvironment
+    // PMREM generator for real-time occasion-reactive HDRI IBL + reflections
     const pmrem = new THREE.PMREMGenerator(renderer);
-    const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-    scene.environment = envTex;
-    scene.environmentIntensity = 0.65;
+    pmrem.compileEquirectangularShader();
 
-    // 3-Point Editorial Fashion Photography Lighting
+    // 3-Point Editorial Fashion Photography Lighting (dynamically updated per occasion HDRI)
     const hemi = new THREE.HemisphereLight('#FFFFFF', '#D8D4CC', 0.55);
     scene.add(hemi);
 
@@ -143,27 +191,54 @@ export default function Mannequin3D({ entries, connections = [], userProfile, it
     rimLight.position.set(-1.4, 3.2, -3.1);
     scene.add(rimLight);
 
-    // Seamless Fashion Atelier Floor & Subtle Contact Shadow
+    // Seamless Studio Solid Floor (shown in SOLID BG mode) + Transparent Shadow-Catcher (shown in HDRI BG modes!)
     const floorMat = new THREE.MeshStandardMaterial({ color: '#EAE8E2', roughness: 0.86, metalness: 0.02 });
-    const floor = new THREE.Mesh(new THREE.CircleGeometry(6.5, 64), floorMat);
-    floor.rotation.x = -Math.PI / 2;
-    floor.position.y = 0;
-    floor.receiveShadow = true;
-    scene.add(floor);
+    const solidFloorMesh = new THREE.Mesh(new THREE.CircleGeometry(6.5, 64), floorMat);
+    solidFloorMesh.rotation.x = -Math.PI / 2;
+    solidFloorMesh.position.y = 0;
+    solidFloorMesh.receiveShadow = true;
+    solidFloorMesh.visible = false;
+    scene.add(solidFloorMesh);
 
-    const pedestalMat = new THREE.MeshStandardMaterial({ color: '#E3E0D8', roughness: 0.65, metalness: 0.05 });
+    const shadowFloorMat = new THREE.ShadowMaterial({ opacity: 0.28 });
+    const shadowFloorMesh = new THREE.Mesh(new THREE.CircleGeometry(4.5, 64), shadowFloorMat);
+    shadowFloorMesh.rotation.x = -Math.PI / 2;
+    shadowFloorMesh.position.y = 0.001;
+    shadowFloorMesh.receiveShadow = true;
+    scene.add(shadowFloorMesh);
+
+    const pedestalMat = new THREE.MeshStandardMaterial({ color: '#E3E0D8', roughness: 0.55, metalness: 0.06 });
     const pedestal = new THREE.Mesh(new THREE.CylinderGeometry(0.50, 0.54, 0.036, 64), pedestalMat);
     pedestal.position.y = 0.018;
     pedestal.receiveShadow = true;
+    pedestal.castShadow = true;
     scene.add(pedestal);
 
-    const ring = new THREE.Mesh(
-      new THREE.RingGeometry(0.515, 0.535, 64),
-      new THREE.MeshBasicMaterial({ color: '#141414', side: THREE.DoubleSide })
-    );
+    const ringMat = new THREE.MeshBasicMaterial({ color: '#141414', side: THREE.DoubleSide });
+    const ring = new THREE.Mesh(new THREE.RingGeometry(0.515, 0.535, 64), ringMat);
     ring.rotation.x = -Math.PI / 2;
     ring.position.y = 0.037;
     scene.add(ring);
+
+    const hdriCache = new Map<string, { envRT: THREE.WebGLRenderTarget; rawTex: THREE.DataTexture; isPhoto: boolean }>();
+    sceneRigRef.current = {
+      scene,
+      renderer,
+      pmrem,
+      hemi,
+      keyLight,
+      fillLight,
+      rimLight,
+      solidFloorMesh,
+      floorMat,
+      shadowFloorMesh,
+      shadowFloorMat,
+      pedestalMat,
+      ringMat,
+      hdriCache,
+      customHdri: null,
+    };
+    setSceneReadyTick(t => t + 1);
 
     const bodyGroup = new THREE.Group();
     const outfitGroup = new THREE.Group();
@@ -213,12 +288,186 @@ export default function Mannequin3D({ entries, connections = [], userProfile, it
       disposeGroup(bodyGroup);
       disposeGroup(outfitGroup);
       disposeGroup(customGlbGroup);
-      envTex.dispose();
+      const rig = sceneRigRef.current;
+      if (rig) {
+        rig.hdriCache.forEach(entry => {
+          entry.envRT.dispose();
+          entry.rawTex.dispose();
+        });
+        rig.hdriCache.clear();
+        if (rig.customHdri) {
+          rig.customHdri.envRT.dispose();
+          rig.customHdri.rawTex.dispose();
+        }
+        sceneRigRef.current = null;
+      }
       pmrem.dispose();
       controls.dispose();
       renderer.dispose();
     };
   }, []);
+
+  // Dynamically load & apply real 2K photographic Poly Haven CC0 .hdr per Occasion!
+  useEffect(() => {
+    const rig = sceneRigRef.current;
+    if (!rig) return;
+
+    const cfg = hdriConfig;
+    const reqId = ++hdriReqSeqRef.current;
+
+    const applyEnvironment = (envTex: THREE.Texture, bgTex: THREE.Texture, isRealPhoto: boolean) => {
+      if (sceneRigRef.current !== rig || hdriReqSeqRef.current !== reqId) return;
+
+      rig.scene.environment = envTex;
+      rig.scene.environmentIntensity = cfg.environmentIntensity;
+
+      const showHdri = backdropMode !== 'solid';
+      rig.solidFloorMesh.visible = !showHdri;
+      rig.shadowFloorMesh.visible = showHdri;
+      rig.shadowFloorMat.opacity = cfg.shadowOpacity;
+
+      if (showHdri) {
+        rig.scene.background = bgTex;
+        rig.scene.backgroundBlurriness =
+          backdropMode === 'sharp' ? 0.0 : isRealPhoto ? cfg.backgroundBlurriness : 0.42;
+        rig.scene.backgroundIntensity = customHdriName ? 0.96 : cfg.backgroundIntensity;
+        rig.scene.fog = null;
+      } else {
+        rig.scene.background = new THREE.Color(cfg.fallbackBg);
+        rig.scene.backgroundBlurriness = 0;
+        rig.scene.backgroundIntensity = 1;
+        rig.scene.fog = new THREE.Fog(cfg.fogColor, 7.5, 17);
+      }
+
+      rig.renderer.toneMappingExposure = cfg.exposure;
+
+      rig.hemi.color.set(cfg.hemi.sky);
+      rig.hemi.groundColor.set(cfg.hemi.ground);
+      rig.hemi.intensity = cfg.hemi.intensity;
+
+      rig.keyLight.color.set(cfg.keyLight.color);
+      rig.keyLight.intensity = cfg.keyLight.intensity;
+      rig.keyLight.position.set(...cfg.keyLight.pos);
+
+      rig.fillLight.color.set(cfg.fillLight.color);
+      rig.fillLight.intensity = cfg.fillLight.intensity;
+      rig.fillLight.position.set(...cfg.fillLight.pos);
+
+      rig.rimLight.color.set(cfg.rimLight.color);
+      rig.rimLight.intensity = cfg.rimLight.intensity;
+      rig.rimLight.position.set(...cfg.rimLight.pos);
+
+      rig.floorMat.color.set(cfg.floor.color);
+      rig.floorMat.roughness = cfg.floor.roughness;
+      rig.floorMat.metalness = cfg.floor.metalness;
+      rig.floorMat.needsUpdate = true;
+
+      rig.pedestalMat.color.set(cfg.pedestal.color);
+      rig.pedestalMat.roughness = cfg.pedestal.roughness;
+      rig.pedestalMat.metalness = cfg.pedestal.metalness;
+      rig.pedestalMat.needsUpdate = true;
+
+      rig.ringMat.color.set(cfg.ringColor);
+    };
+
+    if (customHdriName && rig.customHdri) {
+      setHdriLoading(false);
+      applyEnvironment(rig.customHdri.envRT.texture, rig.customHdri.rawTex, true);
+      return;
+    }
+
+    const cached = rig.hdriCache.get(cfg.key);
+    if (cached && cached.isPhoto) {
+      setHdriLoading(false);
+      applyEnvironment(cached.envRT.texture, cached.rawTex, true);
+      return;
+    }
+
+    // Apply instant fallback while the real 2K .hdr streams in (~80-150ms from /public/hdri)
+    const fallbackTex = createOccasionHdriTexture(cfg, 128, 64);
+    const fallbackRT = rig.pmrem.fromEquirectangular(fallbackTex);
+    applyEnvironment(fallbackRT.texture, fallbackTex, false);
+    setHdriLoading(true);
+
+    const loader = new RGBELoader();
+    loader.setDataType(THREE.HalfFloatType);
+    loader.load(
+      cfg.hdriUrl,
+      rawTex => {
+        fallbackRT.dispose();
+        fallbackTex.dispose();
+        if (sceneRigRef.current !== rig) {
+          rawTex.dispose();
+          return;
+        }
+        rawTex.mapping = THREE.EquirectangularReflectionMapping;
+        rawTex.minFilter = THREE.LinearFilter;
+        rawTex.magFilter = THREE.LinearFilter;
+        const envRT = rig.pmrem.fromEquirectangular(rawTex);
+        const prev = rig.hdriCache.get(cfg.key);
+        if (prev) {
+          prev.envRT.dispose();
+          prev.rawTex.dispose();
+        }
+        rig.hdriCache.set(cfg.key, { envRT, rawTex, isPhoto: true });
+        if (hdriReqSeqRef.current === reqId) {
+          setHdriLoading(false);
+          applyEnvironment(envRT.texture, rawTex, true);
+        }
+      },
+      undefined,
+      () => {
+        // Keep procedural fallback if local .hdr is missing
+        if (sceneRigRef.current === rig) {
+          rig.hdriCache.set(cfg.key, { envRT: fallbackRT, rawTex: fallbackTex, isPhoto: false });
+          if (hdriReqSeqRef.current === reqId) setHdriLoading(false);
+        } else {
+          fallbackRT.dispose();
+          fallbackTex.dispose();
+        }
+      }
+    );
+  }, [hdriConfig, backdropMode, customHdriName, sceneReadyTick]);
+
+  // Optional custom .HDR equirectangular file upload (Poly Haven / studio HDRIs)
+  const handleHdriUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    const rig = sceneRigRef.current;
+    if (!file || !rig) return;
+    const url = URL.createObjectURL(file);
+    const loader = new RGBELoader();
+    loader.setDataType(THREE.HalfFloatType);
+    loader.load(
+      url,
+      rawTex => {
+        rawTex.mapping = THREE.EquirectangularReflectionMapping;
+        const envRT = rig.pmrem.fromEquirectangular(rawTex);
+        if (rig.customHdri) {
+          rig.customHdri.envRT.dispose();
+          rig.customHdri.rawTex.dispose();
+        }
+        rig.customHdri = { envRT, rawTex };
+        setCustomHdriName(file.name);
+        setBackdropMode('bokeh');
+        setSceneReadyTick(t => t + 1);
+        URL.revokeObjectURL(url);
+      },
+      undefined,
+      () => {
+        URL.revokeObjectURL(url);
+      }
+    );
+  };
+
+  const clearCustomHdri = () => {
+    const rig = sceneRigRef.current;
+    if (rig?.customHdri) {
+      rig.customHdri.envRT.dispose();
+      rig.customHdri.rawTex.dispose();
+      rig.customHdri = null;
+    }
+    setCustomHdriName(null);
+  };
 
   // Load optional custom .GLB studio avatar
   const handleGlbUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -283,10 +532,11 @@ export default function Mannequin3D({ entries, connections = [], userProfile, it
     const shMod =
       userProfile.bodyShape === 'Inverted Triangle' ? 1.09 : userProfile.bodyShape === 'Pear / Triangle' ? 0.94 : 1.0;
 
-    const graph = computeStylingGraphSummary(entries, connections);
-    const botEntry = entries.find(e => e.item.category === 'bottoms');
-    const shoeEntry = entries.find(e => e.item.category === 'shoes');
-    const accEntries = entries.filter(e => e.item.category === 'accessories');
+    // Only render garments that are connected into a styling chain on the 2D flatlay
+    const graph = computeStylingGraphSummary(chainedEntries, connections);
+    const botEntry = chainedEntries.find(e => e.item.category === 'bottoms');
+    const shoeEntry = chainedEntries.find(e => e.item.category === 'shoes');
+    const accEntries = chainedEntries.filter(e => e.item.category === 'accessories');
 
     const upperStack = graph.upperStack;
     const hasAnyClosedUpper = upperStack.some(n => n.wearMode !== 'layered-open');
@@ -1026,7 +1276,7 @@ export default function Mannequin3D({ entries, connections = [], userProfile, it
     });
 
     outfitGroup.scale.set(1, heightS, 1);
-  }, [entries, connections, userProfile, finish, customGlbName]);
+  }, [chainedEntries, connections, userProfile, finish, customGlbName]);
 
   const snapCamera = (view: 'front' | '3/4' | 'side' | 'back') => {
     setCameraView(view);
@@ -1044,10 +1294,11 @@ export default function Mannequin3D({ entries, connections = [], userProfile, it
 
   return (
     <div
+      style={{ backgroundColor: hdriConfig.fallbackBg }}
       className={
         expanded
-          ? 'fixed inset-4 sm:inset-6 z-50 bg-[#EFEEE9] border-2 border-obsidian shadow-2xl overflow-hidden select-none'
-          : 'relative w-full h-[500px] sm:h-[600px] xl:h-[640px] bg-[#EFEEE9] overflow-hidden select-none'
+          ? 'fixed inset-4 sm:inset-6 z-50 border-2 border-obsidian shadow-2xl overflow-hidden select-none transition-colors duration-300'
+          : 'relative w-full h-[500px] sm:h-[600px] xl:h-[640px] overflow-hidden select-none transition-colors duration-300'
       }
     >
       {/* Three.js WebGL Mount */}
@@ -1062,7 +1313,7 @@ export default function Mannequin3D({ entries, connections = [], userProfile, it
         <div className="flex flex-wrap items-center gap-1">
           <span className="pointer-events-none font-mono text-[9px] bg-white/85 backdrop-blur px-2 py-1 border border-obsidian/15 text-obsidian">
             {userProfile.height}cm • C:{userProfile.chest} W:{userProfile.waist} H:{userProfile.hips}
-            {connections.length > 0 ? ` • ${connections.length} CHAINED` : ''}
+            {entries.length > 0 ? ` • ${chainedEntries.length}/${entries.length} CHAINED IN 3D` : ''}
           </span>
           <div className="inline-flex bg-white/90 backdrop-blur border border-obsidian/20 p-0.5">
             {(Object.keys(FINISH_PRESETS) as MannequinFinish[]).map(key => (
@@ -1094,7 +1345,73 @@ export default function Mannequin3D({ entries, connections = [], userProfile, it
               onClick={clearCustomGlb}
               className="bg-crimson text-white px-1.5 py-0.5 font-mono text-[9px] uppercase"
             >
-              Reset
+              Reset GLB
+            </button>
+          )}
+        </div>
+
+        {/* Occasion-Synced 2K Real HDRI Environment Telemetry + Backdrop Switch + Custom .HDR Upload */}
+        <div className="flex flex-wrap items-center gap-1">
+          <span
+            title={customHdriName ? `Custom HDRI: ${customHdriName}` : hdriConfig.credit}
+            className="inline-flex items-center gap-1.5 bg-white/90 backdrop-blur border border-obsidian/20 px-2 py-0.5 font-mono text-[9px] uppercase text-obsidian"
+          >
+            <Sun className={`w-2.5 h-2.5 text-vermilion shrink-0 ${hdriLoading ? 'animate-spin' : ''}`} />
+            <span className="font-bold">2K HDRI:</span>
+            <span>{hdriLoading ? 'Loading...' : customHdriName ? customHdriName : hdriConfig.label}</span>
+            {!customHdriName && !hdriLoading && (
+              <span className="inline-flex items-center gap-0.5 ml-0.5">
+                {hdriConfig.swatches.map((hex, i) => (
+                  <span
+                    key={i}
+                    className="w-2 h-2 rounded-full border border-black/20"
+                    style={{ background: hex }}
+                  />
+                ))}
+              </span>
+            )}
+          </span>
+          <div className="inline-flex bg-white/90 backdrop-blur border border-obsidian/20 p-0.5">
+            {(
+              [
+                ['bokeh', 'Bokeh'],
+                ['sharp', '360°'],
+                ['solid', 'Studio'],
+              ] as const
+            ).map(([mode, lbl]) => (
+              <button
+                key={mode}
+                type="button"
+                onClick={() => setBackdropMode(mode)}
+                title={
+                  mode === 'bokeh'
+                    ? 'Realistic 360° HDRI with shallow DSLR bokeh'
+                    : mode === 'sharp'
+                      ? 'Full crisp 360° real HDRI environment'
+                      : 'Clean solid studio floor (real HDRI lighting & reflections remain active)'
+                }
+                className={`px-1.5 py-0.5 font-mono text-[9px] uppercase transition-colors ${
+                  backdropMode === mode ? 'bg-obsidian text-white font-bold' : 'text-neutral-600 hover:text-obsidian'
+                }`}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+          <label
+            className="inline-flex items-center gap-1 bg-white/90 hover:bg-obsidian hover:text-white border border-obsidian/25 px-2 py-0.5 font-mono text-[9px] uppercase cursor-pointer transition-colors"
+            title="Upload a custom .hdr equirectangular environment map"
+          >
+            <Upload className="w-2.5 h-2.5" /> .HDR
+            <input type="file" accept=".hdr" className="hidden" onChange={handleHdriUpload} />
+          </label>
+          {customHdriName && (
+            <button
+              type="button"
+              onClick={clearCustomHdri}
+              className="bg-crimson text-white px-1.5 py-0.5 font-mono text-[9px] uppercase"
+            >
+              Auto HDRI
             </button>
           )}
         </div>
@@ -1134,36 +1451,72 @@ export default function Mannequin3D({ entries, connections = [], userProfile, it
         </button>
       </div>
 
-      {/* Bottom Active Dressed Garment Chips */}
+      {/* Bottom Active Dressed Garment Chips (Only chained garments display in 3D!) */}
       <div className="absolute bottom-3 left-3 right-3 z-10 flex flex-wrap items-center justify-between gap-2 pointer-events-none">
-        <div className="flex flex-wrap gap-1.5 pointer-events-auto max-w-[82%]">
+        <div className="flex flex-wrap items-center gap-1.5 pointer-events-auto max-w-[82%]">
           {entries.length === 0 ? (
             <span className="bg-white/90 border border-obsidian/20 px-3 py-1.5 font-mono text-[10px] uppercase text-neutral-600">
-              Drag or click + Add from catalog (or load a Preset below) to dress the mannequin
+              Add garments from catalog &amp; connect them in a 2D Flatlay chain to display in 3D
             </span>
-          ) : (
-            entries.map(e => {
-              const fit = itemFits[e.instanceId];
-              const dot = fit?.status === 'tight' ? 'bg-crimson' : fit?.status === 'loose' ? 'bg-amberpop' : 'bg-jade';
-              return (
-                <span
-                  key={e.instanceId}
-                  className="inline-flex items-center gap-1.5 bg-white/95 backdrop-blur border border-obsidian/25 px-2 py-1 text-[10px] font-mono shadow-sm"
+          ) : chainedEntries.length === 0 ? (
+            <div className="inline-flex flex-wrap items-center gap-2 bg-white/95 backdrop-blur border border-obsidian px-3 py-1.5 shadow-sm">
+              <span className="font-mono text-[10px] uppercase text-obsidian">
+                {entries.length} piece{entries.length === 1 ? '' : 's'} not chained yet — connect on 2D Flatlay to show in 3D
+              </span>
+              {onOpen2dFlatlay && (
+                <button
+                  type="button"
+                  onClick={onOpen2dFlatlay}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 bg-obsidian text-white hover:bg-vermilion font-mono text-[9px] uppercase font-bold transition-colors"
                 >
-                  <span className={`w-1.5 h-1.5 rounded-full ${dot}`} />
-                  <span className="truncate max-w-[125px] font-medium">{e.item.name}</span>
-                  <span className="text-neutral-400">({e.selectedSize})</span>
-                  <button
-                    type="button"
-                    onClick={() => onRemoveItem(e.instanceId)}
-                    className="ml-0.5 text-neutral-400 hover:text-crimson font-bold"
-                    title="Remove from mannequin"
+                  <Link2 className="w-2.5 h-2.5" /> Open 2D Chain
+                </button>
+              )}
+              {onAutoWire && entries.length >= 2 && (
+                <button
+                  type="button"
+                  onClick={onAutoWire}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 bg-vermilion text-white hover:bg-obsidian font-mono text-[9px] uppercase font-bold transition-colors"
+                >
+                  <Sparkles className="w-2.5 h-2.5" /> Auto-Chain
+                </button>
+              )}
+            </div>
+          ) : (
+            <>
+              {chainedEntries.map(e => {
+                const fit = itemFits[e.instanceId];
+                const dot = fit?.status === 'tight' ? 'bg-crimson' : fit?.status === 'loose' ? 'bg-amberpop' : 'bg-jade';
+                return (
+                  <span
+                    key={e.instanceId}
+                    className="inline-flex items-center gap-1.5 bg-white/95 backdrop-blur border border-obsidian/25 px-2 py-1 text-[10px] font-mono shadow-sm"
                   >
-                    &times;
-                  </button>
-                </span>
-              );
-            })
+                    <span className={`w-1.5 h-1.5 rounded-full ${dot}`} />
+                    <span className="truncate max-w-[125px] font-medium">{e.item.name}</span>
+                    <span className="text-neutral-400">({e.selectedSize})</span>
+                    <button
+                      type="button"
+                      onClick={() => onRemoveItem(e.instanceId)}
+                      className="ml-0.5 text-neutral-400 hover:text-crimson font-bold"
+                      title="Remove from canvas"
+                    >
+                      &times;
+                    </button>
+                  </span>
+                );
+              })}
+              {unchainedEntries.length > 0 && (
+                <button
+                  type="button"
+                  onClick={onOpen2dFlatlay}
+                  title="Unchained garments on the 2D Flatlay are hidden in 3D until connected"
+                  className="inline-flex items-center gap-1 bg-white/80 hover:bg-obsidian hover:text-white border border-dashed border-obsidian/45 px-2 py-1 text-[9px] font-mono uppercase text-neutral-600 transition-colors"
+                >
+                  <Link2 className="w-2.5 h-2.5" /> +{unchainedEntries.length} unchained (off 3D)
+                </button>
+              )}
+            </>
           )}
         </div>
         <span className="hidden sm:inline-block bg-obsidian/75 text-white font-mono text-[9px] uppercase px-2 py-1">

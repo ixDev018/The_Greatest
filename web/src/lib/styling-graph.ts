@@ -150,6 +150,29 @@ export function isStackingRelation(rel: StylingRelationType): boolean {
 }
 
 /**
+ * Returns the set of canvas instanceIds participating in at least one valid chain link.
+ * Only garments in this set are displayed on the 3D Mannequin.
+ */
+export function getConnectedInstanceIds(
+  entries: Pick<CanvasEntry, 'instanceId'>[],
+  connections: StylingConnection[]
+): Set<string> {
+  const validIds = new Set(entries.map(e => e.instanceId));
+  const connected = new Set<string>();
+  for (const conn of connections) {
+    if (
+      conn.sourceInstanceId !== conn.targetInstanceId &&
+      validIds.has(conn.sourceInstanceId) &&
+      validIds.has(conn.targetInstanceId)
+    ) {
+      connected.add(conn.sourceInstanceId);
+      connected.add(conn.targetInstanceId);
+    }
+  }
+  return connected;
+}
+
+/**
  * Context-aware valid approaches for a directed pair (source -> target).
  */
 export function getValidRelationsForPair(source: ClothingItem, target: ClothingItem): StylingRelationType[] {
