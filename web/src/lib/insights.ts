@@ -1,16 +1,19 @@
 import { evaluateOutfit, findBestFittingSize, rankPresetsForUser } from './gscore';
+import { RELATION_CATALOG } from './styling-graph';
 import type {
   CanvasEntry,
   ClothingItem,
   FashionRules,
   InsightsResponse,
   PresetOutfit,
+  StylingConnection,
   UserAccount,
 } from './types';
 
 interface InsightsInput {
   prompt: string;
   canvasEntries: Array<CanvasEntry & { item: ClothingItem }>;
+  connections?: StylingConnection[];
   occasion: string;
   user: UserAccount;
   allItems: ClothingItem[];
@@ -25,9 +28,24 @@ interface InsightsInput {
  * returns high-signal editorial critique + personalized preset/item recommendations.
  */
 export async function generateStylistInsights(input: InsightsInput): Promise<InsightsResponse> {
-  const { prompt, canvasEntries, occasion, user, allItems, presets, rules } = input;
-  const evalRes = evaluateOutfit(canvasEntries, user.profile, occasion, rules);
+  const { prompt, canvasEntries, connections = [], occasion, user, allItems, presets, rules } = input;
+  const evalRes = evaluateOutfit(canvasEntries, user.profile, occasion, rules, connections);
   const rankedPresets = rankPresetsForUser(presets, allItems, user, occasion, rules);
+  const entryMap = new Map(canvasEntries.map(e => [e.instanceId, e]));
+  const stylingChainSummary = connections
+    .map(c => {
+      const src = entryMap.get(c.sourceInstanceId);
+      const tgt = entryMap.get(c.targetInstanceId);
+      if (!src || !tgt) return null;
+      return {
+        source: src.item.name,
+        relation: RELATION_CATALOG[c.relation]?.label || c.relation,
+        target: tgt.item.name,
+        modifiers: c.modifiers || [],
+        note: c.note || '',
+      };
+    })
+    .filter((x): x is NonNullable<typeof x> => Boolean(x));
 
   // Pick grounded candidate items & preset based on prompt intent + G-Score needs
   const q = (prompt || '').toLowerCase();
@@ -77,6 +95,8 @@ export async function generateStylistInsights(input: InsightsInput): Promise<Ins
     occasion: targetOccasion,
     userMeasurements: user.profile,
     currentOutfit: canvasEntries.map(e => ({ name: e.item.name, brand: e.item.brand, color: e.item.color, silhouette: e.item.silhouette, vibe: e.item.vibe, size: e.selectedSize, stretchPct: e.item.stretchPct })),
+    stylingChain: stylingChainSummary,
+    connectionDiagnostics: evalRes.connectionDiagnostics || [],
     gScore: evalRes.score,
     layerScores: {
       technical: evalRes.layers.technical.score,
@@ -206,15 +226,22 @@ export async function generateStylistInsights(input: InsightsInput): Promise<Ins
     critique = `Sharp execution across all three layers (Technical ${evalRes.layers.technical.score}, Contextual ${evalRes.layers.contextual.score}, Physical Fit ${evalRes.layers.physicalFit.score}). The silhouette sits cleanly on your ${user.profile.bodyShape} proportions${
       preferWarm ? ', and adding a structured outerwear layer will lock in warmth without losing your waistline.' : ' and is ready to publish to the Community Lookbook for +50 G-Tokens.'
     }`;
+    const chainIssue = (evalRes.connectionDiagnostics || []).find(d => d.status === 'conflict' || d.status === 'caution');
+    const chainBonus = (evalRes.connectionDiagnostics || []).find(d => d.status === 'bonus');
     actionItems.push(
-      evalRes.layers.technical.notes[0] || 'Palette & proportion balance read cohesive and intentional.',
+      chainIssue
+        ? `Chain Fix: ${chainIssue.detail}${chainIssue.quickFix ? ` (${chainIssue.quickFix.label})` : ''}`
+        : chainBonus
+          ? `Styling Chain Win: ${chainBonus.detail}`
+          : evalRes.layers.technical.notes[0] || 'Palette & proportion balance read cohesive and intentional.',
       recommendedItems[0] ? `Optional elevation: layer or swap "${recommendedItems[0].name}" (${recommendedItems[0].brand}) for an alternate mood.` : 'Publish now to unlock +50 G-Tokens.',
-      'Toggle VTON Try-On or spin the 3D Mannequin to inspect side-profile drape before saving.'
+      'Toggle VTON Try-On or spin the 3D Mannequin to inspect how your styling chain drapes before saving.'
     );
   } else {
+    const chainIssue = (evalRes.connectionDiagnostics || []).find(d => d.status === 'conflict' || d.status === 'caution');
     headline = `Solid Foundation (${evalRes.score}/100) — One Move from 85+`;
     critique = `Your look works for ${rules.occasions[targetOccasion]?.label || targetOccasion}, with ${evalRes.layers.physicalFit.score}/100 physical stretch alignment. ${
-      evalRes.layers.technical.issues[0] || evalRes.layers.contextual.issues[0] || 'Adding one purposeful layer or tightening the silhouette contrast will push this past the 80+ editorial threshold.'
+      chainIssue?.detail || evalRes.layers.technical.issues[0] || evalRes.layers.contextual.issues[0] || 'Adding one purposeful layer or wiring a French Tuck / shoulder drape link will push this past the 80+ editorial threshold.'
     }`;
     if (recommendedItems[0]) {
       actionItems.push(`Recommended piece: "${recommendedItems[0].name}" (${recommendedItems[0].source === 'wardrobe' ? 'In your closet' : `${recommendedItems[0].brand} • $${recommendedItems[0].price}`}).`);

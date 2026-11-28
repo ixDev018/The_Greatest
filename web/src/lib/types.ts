@@ -100,6 +100,63 @@ export interface CanvasEntry {
   selectedSize: string;
 }
 
+export type StylingRelationType =
+  | 'on-top-of'
+  | 'worn-open-over'
+  | 'draped-over'
+  | 'tied-at-waist'
+  | 'tucked-into'
+  | 'french-tuck'
+  | 'untucked-over'
+  | 'belted-over'
+  | 'cuffed-above'
+  | 'tucked-into-boots'
+  | 'draped-over-shoe'
+  | 'paired-with';
+
+export type StylingModifier =
+  | 'hem-peek'
+  | 'collar-peek'
+  | 'cuff-peek'
+  | 'sleeves-pushed'
+  | 'sleeves-rolled'
+  | 'knotted-front'
+  | 'bloused-out'
+  | 'crossbody'
+  | 'color-echo';
+
+export interface StylingConnection {
+  id: string;
+  sourceInstanceId: string;
+  targetInstanceId: string;
+  relation: StylingRelationType;
+  modifiers?: StylingModifier[];
+  note?: string;
+}
+
+export interface SerializedStylingConnection {
+  sourceItemId: string;
+  targetItemId: string;
+  relation: StylingRelationType;
+  modifiers?: StylingModifier[];
+  note?: string;
+}
+
+export interface ConnectionEvaluation {
+  connectionId: string;
+  status: 'bonus' | 'valid' | 'caution' | 'conflict';
+  scoreDelta: number;
+  label: string;
+  detail: string;
+  quickFix?: {
+    label: string;
+    action: 'change-relation' | 'flip-direction' | 'size-up';
+    targetRelation?: StylingRelationType;
+    suggestedSize?: string;
+    targetInstanceId?: string;
+  };
+}
+
 export interface OccasionRule {
   label: string;
   idealVibes: string[];
@@ -170,6 +227,7 @@ export interface OutfitEvaluation {
   failureReasons: { tag: string; text: string }[];
   weakestEntry: (CanvasEntry & { item: ClothingItem }) | null;
   missingCategories: string[];
+  connectionDiagnostics?: ConnectionEvaluation[];
 }
 
 export interface UpgradeCandidate {
@@ -198,6 +256,7 @@ export interface PresetOutfit {
   occasion: string;
   vibe: GarmentVibe;
   itemIds: string[];
+  connections?: SerializedStylingConnection[];
   tags: string[];
   sourceBadges: string[];
 }
@@ -252,6 +311,7 @@ export interface CommunityPost {
   occasion: string;
   score: number;
   itemIds: string[];
+  connections?: SerializedStylingConnection[];
   likes: number;
   likedByMe: boolean;
   remixes: number;

@@ -26,6 +26,7 @@ export async function POST(req: Request) {
       occasion: String(body.occasion || 'work'),
       score: Number(body.score) || 85,
       itemIds: Array.isArray(body.itemIds) ? body.itemIds : [],
+      connections: Array.isArray(body.connections) ? body.connections : undefined,
       likes: 1,
       likedByMe: true,
       remixes: 0,

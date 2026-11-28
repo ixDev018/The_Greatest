@@ -9,12 +9,22 @@ import ProfileView from './ProfileView';
 import StoreDashboard from './StoreDashboard';
 import AdminConsole from './AdminConsole';
 import { evaluateOutfit, findBestFittingSize, getUpgradeSuggestions, rankPresetsForUser } from '@/lib/gscore';
+import {
+  autoWireOutfit,
+  computeChainLayout,
+  getValidRelationsForPair,
+  hydrateSerializedConnections,
+  resolveInitialConnection,
+  serializeConnections,
+  wouldCreateLayerCycle,
+} from '@/lib/styling-graph';
 import type {
   BootstrapPayload,
   CanvasEntry,
   ClothingItem,
   InsightsResponse,
   Role,
+  StylingConnection,
   UserProfile,
 } from '@/lib/types';
 
@@ -59,10 +69,15 @@ export default function TheGreatestApp() {
   // Interactive Canvas state (synced across 3D Mannequin, 2D Flatlay & VTON)
   const [occasion, setOccasion] = useState('work');
   const [canvasItems, setCanvasItems] = useState<CanvasEntry[]>([
-    { instanceId: 'init-1', itemId: 'TG-002', x: 248, y: 52, z: 10, selectedSize: 'S' },
-    { instanceId: 'init-2', itemId: 'TG-216', x: 248, y: 274, z: 11, selectedSize: 'S' },
-    { instanceId: 'init-3', itemId: 'TG-006', x: 452, y: 52, z: 12, selectedSize: 'M' },
-    { instanceId: 'init-4', itemId: 'TG-007', x: 452, y: 274, z: 13, selectedSize: 'EU 38' },
+    { instanceId: 'init-3', itemId: 'TG-006', x: 96, y: 74, z: 10, selectedSize: 'M' },
+    { instanceId: 'init-1', itemId: 'TG-002', x: 374, y: 74, z: 11, selectedSize: 'S' },
+    { instanceId: 'init-2', itemId: 'TG-216', x: 374, y: 342, z: 12, selectedSize: 'S' },
+    { instanceId: 'init-4', itemId: 'TG-007', x: 652, y: 342, z: 13, selectedSize: 'EU 38' },
+  ]);
+  const [connections, setConnections] = useState<StylingConnection[]>([
+    { id: 'sc-init-1', sourceInstanceId: 'init-3', targetInstanceId: 'init-1', relation: 'worn-open-over' },
+    { id: 'sc-init-2', sourceInstanceId: 'init-1', targetInstanceId: 'init-2', relation: 'tucked-into' },
+    { id: 'sc-init-3', sourceInstanceId: 'init-2', targetInstanceId: 'init-4', relation: 'cuffed-above' },
   ]);
   const [activePresetId, setActivePresetId] = useState<string | null>('pre-1');
 
@@ -112,13 +127,13 @@ export default function TheGreatestApp() {
     if (!currentUser || !data) {
       return evaluateOutfit([], { height: 168, weight: 59, bodyShape: 'Hourglass', chest: 88, waist: 68, hips: 94, inseam: 76, styleSlider: 45, onboardingComplete: true }, occasion);
     }
-    return evaluateOutfit(hydratedCanvas, currentUser.profile, occasion, data.rules);
-  }, [hydratedCanvas, currentUser, data, occasion]);
+    return evaluateOutfit(hydratedCanvas, currentUser.profile, occasion, data.rules, connections);
+  }, [hydratedCanvas, currentUser, data, occasion, connections]);
 
   const upgrades = useMemo(() => {
     if (!currentUser || !data) return null;
-    return getUpgradeSuggestions(hydratedCanvas, evalResult, data.items, currentUser, occasion, data.rules);
-  }, [hydratedCanvas, evalResult, data, currentUser, occasion]);
+    return getUpgradeSuggestions(hydratedCanvas, evalResult, data.items, currentUser, occasion, data.rules, connections);
+  }, [hydratedCanvas, evalResult, data, currentUser, occasion, connections]);
 
   const rankedPresets = useMemo(() => {
     if (!currentUser || !data) return [];
@@ -138,6 +153,7 @@ export default function TheGreatestApp() {
             prompt,
             occasion,
             canvasItems,
+            connections,
           }),
         });
         if (res.ok) {
@@ -147,11 +163,16 @@ export default function TheGreatestApp() {
         setInsightsLoading(false);
       }
     },
-    [currentUser, occasion, canvasItems]
+    [currentUser, occasion, canvasItems, connections]
   );
 
-  // Refresh AI Insights automatically when entering Canvas or changing outfit
-  const canvasSig = canvasItems.map(c => `${c.itemId}:${c.selectedSize}`).join('|') + '@' + occasion;
+  // Refresh AI Insights automatically when entering Canvas or changing outfit / chain
+  const canvasSig =
+    canvasItems.map(c => `${c.itemId}:${c.selectedSize}`).join('|') +
+    '#' +
+    connections.map(c => `${c.sourceInstanceId}>${c.relation}>${c.targetInstanceId}:${(c.modifiers || []).join(',')}`).join('|') +
+    '@' +
+    occasion;
   useEffect(() => {
     if (role === 'user' && userTab === 'canvas' && currentUser) {
       const timer = setTimeout(() => {
@@ -178,6 +199,92 @@ export default function TheGreatestApp() {
     setCanvasItems(prev => [...prev, { instanceId: `CV-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`, itemId, x: pos.x, y: pos.y, z: maxZ, selectedSize: best }]);
   };
 
+  // Styling Chain CRUD Handlers
+  const handleAddConnection = (sourceInstanceId: string, targetInstanceId: string): string | null => {
+    const src = hydratedCanvas.find(e => e.instanceId === sourceInstanceId);
+    const tgt = hydratedCanvas.find(e => e.instanceId === targetInstanceId);
+    if (!src || !tgt || sourceInstanceId === targetInstanceId) return null;
+
+    const existing = connections.find(
+      c =>
+        (c.sourceInstanceId === sourceInstanceId && c.targetInstanceId === targetInstanceId) ||
+        (c.sourceInstanceId === targetInstanceId && c.targetInstanceId === sourceInstanceId)
+    );
+    if (existing) {
+      toast('These two pieces are already linked — click the link pill to configure.', 'dark');
+      return existing.id;
+    }
+
+    const resolved = resolveInitialConnection(src, tgt);
+    if (wouldCreateLayerCycle(connections, resolved.sourceInstanceId, resolved.targetInstanceId, resolved.relation)) {
+      toast('Cannot create a circular layering loop — flip or adjust an existing layer link first.', 'danger');
+      return null;
+    }
+
+    const id = `SC-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+    const nextConn: StylingConnection = {
+      id,
+      sourceInstanceId: resolved.sourceInstanceId,
+      targetInstanceId: resolved.targetInstanceId,
+      relation: resolved.relation,
+      modifiers: resolved.modifiers.length > 0 ? resolved.modifiers : undefined,
+    };
+    setConnections(prev => [...prev, nextConn]);
+    return id;
+  };
+
+  const handleUpdateConnection = (
+    id: string,
+    patch: Partial<Pick<StylingConnection, 'relation' | 'modifiers' | 'note'>>
+  ) => {
+    const target = connections.find(c => c.id === id);
+    if (!target) return;
+    const nextRel = patch.relation || target.relation;
+    if (
+      patch.relation &&
+      wouldCreateLayerCycle(connections, target.sourceInstanceId, target.targetInstanceId, nextRel, id)
+    ) {
+      toast('That approach would create a layering cycle — try flipping direction instead.', 'danger');
+      return;
+    }
+    setConnections(prev => prev.map(c => (c.id === id ? { ...c, ...patch } : c)));
+  };
+
+  const handleFlipConnection = (id: string) => {
+    const target = connections.find(c => c.id === id);
+    if (!target) return;
+    const newSrc = hydratedCanvas.find(e => e.instanceId === target.targetInstanceId);
+    const newTgt = hydratedCanvas.find(e => e.instanceId === target.sourceInstanceId);
+    if (!newSrc || !newTgt) return;
+
+    const validForFlipped = getValidRelationsForPair(newSrc.item, newTgt.item);
+    const nextRel = validForFlipped.includes(target.relation) ? target.relation : validForFlipped[0] || 'paired-with';
+    if (wouldCreateLayerCycle(connections, newSrc.instanceId, newTgt.instanceId, nextRel, id)) {
+      toast('Flipping this link would create a circular layering loop.', 'danger');
+      return;
+    }
+    setConnections(prev =>
+      prev.map(c =>
+        c.id === id
+          ? { ...c, sourceInstanceId: newSrc.instanceId, targetInstanceId: newTgt.instanceId, relation: nextRel }
+          : c
+      )
+    );
+  };
+
+  const handleDeleteConnection = (id: string) => {
+    setConnections(prev => prev.filter(c => c.id !== id));
+  };
+
+  const handleAutoWire = () => {
+    if (hydratedCanvas.length < 2) return;
+    const autoConns = autoWireOutfit(hydratedCanvas);
+    const layout = computeChainLayout(hydratedCanvas, autoConns);
+    setConnections(autoConns);
+    setCanvasItems(prev => prev.map(c => (layout[c.instanceId] ? { ...c, ...layout[c.instanceId] } : c)));
+    toast(`Chained ${autoConns.length} configurable styling link(s) — click any pill to customize!`, 'accent');
+  };
+
   const handleLoadPreset = (presetId: string) => {
     const preset = rankedPresets.find(p => p.id === presetId);
     if (!preset || !currentUser || !data) return;
@@ -191,8 +298,20 @@ export default function TheGreatestApp() {
       const sz = findBestFittingSize(it, currentUser.profile, data.rules).bestSize || it.sizeLabel;
       return { instanceId: `PR-${preset.id}-${idx}`, itemId: it.id, x: pos.x, y: pos.y, z: 10 + idx, selectedSize: sz };
     });
-    setCanvasItems(next);
-    toast(`Loaded preset "${preset.name}" onto 3D Mannequin & Canvas!`, 'accent');
+    const hydratedNext = next
+      .map(e => {
+        const item = itemMap.get(e.itemId);
+        return item ? { ...e, item } : null;
+      })
+      .filter((x): x is CanvasEntry & { item: ClothingItem } => Boolean(x));
+    const nextConns =
+      preset.connections && preset.connections.length > 0
+        ? hydrateSerializedConnections(next, preset.connections)
+        : autoWireOutfit(hydratedNext);
+    const layout = computeChainLayout(hydratedNext, nextConns);
+    setCanvasItems(next.map(c => (layout[c.instanceId] ? { ...c, ...layout[c.instanceId] } : c)));
+    setConnections(nextConns);
+    toast(`Loaded preset "${preset.name}" with ${nextConns.length} styling link(s)!`, 'accent');
   };
 
   const handleToggleLikePreset = async (presetId: string) => {
@@ -214,19 +333,29 @@ export default function TheGreatestApp() {
     if (mode === 'low') {
       setOccasion('formal');
       setCanvasItems([
-        { instanceId: 'low-1', itemId: 'TG-003', x: 248, y: 52, z: 11, selectedSize: 'L' },
-        { instanceId: 'low-2', itemId: 'TG-211', x: 452, y: 52, z: 12, selectedSize: 'S' },
-        { instanceId: 'low-3', itemId: 'TG-207', x: 248, y: 274, z: 13, selectedSize: 'L' },
+        { instanceId: 'low-2', itemId: 'TG-211', x: 96, y: 74, z: 11, selectedSize: 'S' },
+        { instanceId: 'low-1', itemId: 'TG-003', x: 374, y: 74, z: 12, selectedSize: 'L' },
+        { instanceId: 'low-3', itemId: 'TG-207', x: 374, y: 342, z: 13, selectedSize: 'L' },
       ]);
-      toast('Loaded <50 stress-test fit — inspect NOT IT diagnosis & AI Insights!', 'danger');
+      setConnections([
+        { id: 'sc-low-1', sourceInstanceId: 'low-2', targetInstanceId: 'low-1', relation: 'on-top-of' },
+        { id: 'sc-low-2', sourceInstanceId: 'low-1', targetInstanceId: 'low-3', relation: 'untucked-over' },
+      ]);
+      toast('Loaded <50 stress-test fit — inspect NOT IT diagnosis & layering conflicts!', 'danger');
     } else {
       setOccasion('work');
       setCanvasItems([
-        { instanceId: 'hi-1', itemId: 'TG-002', x: 248, y: 52, z: 11, selectedSize: 'S' },
-        { instanceId: 'hi-2', itemId: 'TG-006', x: 452, y: 52, z: 12, selectedSize: 'M' },
-        { instanceId: 'hi-3', itemId: 'TG-004', x: 248, y: 274, z: 13, selectedSize: 'S' },
-        { instanceId: 'hi-4', itemId: 'TG-007', x: 452, y: 274, z: 14, selectedSize: 'EU 38' },
-        { instanceId: 'hi-5', itemId: 'TG-008', x: 48, y: 60, z: 15, selectedSize: 'One Size' },
+        { instanceId: 'hi-5', itemId: 'TG-008', x: 46, y: 74, z: 15, selectedSize: 'One Size' },
+        { instanceId: 'hi-2', itemId: 'TG-006', x: 310, y: 74, z: 12, selectedSize: 'M' },
+        { instanceId: 'hi-1', itemId: 'TG-002', x: 588, y: 74, z: 11, selectedSize: 'S' },
+        { instanceId: 'hi-3', itemId: 'TG-004', x: 588, y: 342, z: 13, selectedSize: 'S' },
+        { instanceId: 'hi-4', itemId: 'TG-007', x: 866, y: 342, z: 14, selectedSize: 'EU 38' },
+      ]);
+      setConnections([
+        { id: 'sc-hi-1', sourceInstanceId: 'hi-2', targetInstanceId: 'hi-1', relation: 'worn-open-over' },
+        { id: 'sc-hi-2', sourceInstanceId: 'hi-1', targetInstanceId: 'hi-3', relation: 'tucked-into' },
+        { id: 'sc-hi-3', sourceInstanceId: 'hi-3', targetInstanceId: 'hi-4', relation: 'tucked-into-boots' },
+        { id: 'sc-hi-4', sourceInstanceId: 'hi-5', targetInstanceId: 'hi-1', relation: 'paired-with', modifiers: ['color-echo'] },
       ]);
       toast('Loaded >90 Editorial Fit — Community Publishing unlocked!', 'success');
     }
@@ -286,6 +415,7 @@ export default function TheGreatestApp() {
         occasion,
         score: evalResult.score,
         itemIds: hydratedCanvas.map(e => e.item.id),
+        connections: serializeConnections(canvasItems, connections),
       }),
     });
     if (res.ok) {
@@ -310,18 +440,29 @@ export default function TheGreatestApp() {
     setOccasion(post.occasion || 'work');
     setActivePresetId(null);
     const catCounts: Record<string, number> = {};
-    setCanvasItems(
-      post.itemIds
-        .map((id, idx) => {
-          const it = itemMap.get(id);
-          if (!it) return null;
-          const n = catCounts[it.category] || 0;
-          catCounts[it.category] = n + 1;
-          const pos = getZonePos(it.category, n);
-          return { instanceId: `RMX-${idx}-${Date.now()}`, itemId: it.id, x: pos.x, y: pos.y, z: 10 + idx, selectedSize: it.sizeLabel };
-        })
-        .filter((x): x is CanvasEntry => Boolean(x))
-    );
+    const nextEntries = post.itemIds
+      .map((id, idx) => {
+        const it = itemMap.get(id);
+        if (!it) return null;
+        const n = catCounts[it.category] || 0;
+        catCounts[it.category] = n + 1;
+        const pos = getZonePos(it.category, n);
+        return { instanceId: `RMX-${idx}-${Date.now()}`, itemId: it.id, x: pos.x, y: pos.y, z: 10 + idx, selectedSize: it.sizeLabel };
+      })
+      .filter((x): x is CanvasEntry => Boolean(x));
+    const hydratedRmx = nextEntries
+      .map(e => {
+        const item = itemMap.get(e.itemId);
+        return item ? { ...e, item } : null;
+      })
+      .filter((x): x is CanvasEntry & { item: ClothingItem } => Boolean(x));
+    const nextConns =
+      post.connections && post.connections.length > 0
+        ? hydrateSerializedConnections(nextEntries, post.connections)
+        : autoWireOutfit(hydratedRmx);
+    const layout = computeChainLayout(hydratedRmx, nextConns);
+    setCanvasItems(nextEntries.map(c => (layout[c.instanceId] ? { ...c, ...layout[c.instanceId] } : c)));
+    setConnections(nextConns);
     setRole('user');
     setUserTab('canvas');
     await refresh();
@@ -604,6 +745,7 @@ export default function TheGreatestApp() {
               rules={data.rules}
               occasion={occasion}
               canvasEntries={hydratedCanvas}
+              connections={connections}
               evalResult={evalResult}
               upgrades={upgrades}
               presets={rankedPresets}
@@ -613,26 +755,28 @@ export default function TheGreatestApp() {
               mlStatus={data.mlStatus}
               onSetOccasion={setOccasion}
               onAddItem={handleAddItem}
-              onRemoveItem={id => setCanvasItems(prev => prev.filter(c => c.instanceId !== id))}
+              onRemoveItem={id => {
+                setCanvasItems(prev => prev.filter(c => c.instanceId !== id));
+                setConnections(prev => prev.filter(conn => conn.sourceInstanceId !== id && conn.targetInstanceId !== id));
+              }}
               onMoveItem={(id, x, y, z) => setCanvasItems(prev => prev.map(c => (c.instanceId === id ? { ...c, x, y, z } : c)))}
               onChangeSize={(id, sz) => {
                 setCanvasItems(prev => prev.map(c => (c.instanceId === id ? { ...c, selectedSize: sz } : c)));
-                toast(`Updated size to ${sz} — physical fit recalculated.`, 'dark');
+                toast(`Updated size to ${sz} — physical fit & layering recalculated.`, 'dark');
               }}
-              onAutoArrange={() =>
-                setCanvasItems(prev => {
-                  const counts: Record<string, number> = {};
-                  return prev.map(c => {
-                    const cat = itemMap.get(c.itemId)?.category || 'tops';
-                    const n = counts[cat] || 0;
-                    counts[cat] = n + 1;
-                    const pos = getZonePos(cat, n);
-                    return { ...c, x: pos.x, y: pos.y };
-                  });
-                })
-              }
+              onAddConnection={handleAddConnection}
+              onUpdateConnection={handleUpdateConnection}
+              onFlipConnection={handleFlipConnection}
+              onDeleteConnection={handleDeleteConnection}
+              onClearConnections={() => setConnections([])}
+              onAutoWire={handleAutoWire}
+              onAutoArrange={() => {
+                const layout = computeChainLayout(hydratedCanvas, connections);
+                setCanvasItems(prev => prev.map(c => (layout[c.instanceId] ? { ...c, ...layout[c.instanceId] } : c)));
+              }}
               onClearCanvas={() => {
                 setCanvasItems([]);
+                setConnections([]);
                 setActivePresetId(null);
               }}
               onLoadDemoFit={handleLoadDemoFit}
@@ -712,6 +856,7 @@ export default function TheGreatestApp() {
               onDeleteData={async () => {
                 await fetch(`/api/profile?userId=${encodeURIComponent(currentUser.id)}`, { method: 'DELETE' });
                 setCanvasItems([]);
+                setConnections([]);
                 await refresh();
                 toast('All personal measurements, wardrobe uploads & selfies permanently deleted.', 'danger');
               }}

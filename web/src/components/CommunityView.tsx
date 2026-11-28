@@ -123,10 +123,10 @@ export default function CommunityView({
                     <div className="font-display font-extrabold text-lg leading-none text-jade">{post.score}</div>
                   </div>
                 </div>
-                <div className="grid grid-cols-2 gap-2 bg-chalk p-3 border border-hairline min-h-[175px]">
+                <div className="grid grid-cols-2 auto-rows-[96px] content-start gap-2 bg-chalk p-3 border border-hairline min-h-[175px]">
                   {lookItems.slice(0, 4).map(it => (
-                    <div key={it.id} className="bg-white p-2 flex flex-col items-center border border-hairline/70">
-                      <img src={it.image} alt={it.name} className="h-16 object-contain garment-cutout-shadow" />
+                    <div key={it.id} className="h-[96px] bg-white p-2 flex flex-col items-center justify-center border border-hairline/70">
+                      <img src={it.image} alt={it.name} className="h-14 max-w-full object-contain garment-cutout-shadow" />
                       <span className="font-mono text-[9px] text-neutral-500 truncate w-full text-center mt-1">{it.name}</span>
                     </div>
                   ))}

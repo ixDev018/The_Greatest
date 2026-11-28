@@ -42,16 +42,28 @@ class SegmentRequest(BaseModel):
 
 class VtonGarment(BaseModel):
     id: str
+    instanceId: str | None = None
     name: str
     category: str
+    garmentType: str = ""
     color: str
     silhouette: str = "tailored"
     image: str = ""
 
 
+class VtonConnection(BaseModel):
+    id: str = ""
+    sourceInstanceId: str
+    targetInstanceId: str
+    relation: str
+    modifiers: list[str] = Field(default_factory=list)
+    note: str = ""
+
+
 class VtonRequest(BaseModel):
     personImage: str | None = None
     garments: list[VtonGarment] = Field(default_factory=list)
+    connections: list[VtonConnection] = Field(default_factory=list)
     bodyShape: str = "Hourglass"
     height: float = 168
     chest: float = 88
@@ -82,6 +94,7 @@ def virtual_try_on(req: VtonRequest) -> dict[str, Any]:
     try:
         return run_vton_pipeline(
             garments=[g.model_dump() for g in req.garments],
+            connections=[c.model_dump() for c in req.connections],
             body_shape=req.bodyShape,
             height=req.height,
             chest=req.chest,

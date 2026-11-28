@@ -1,4 +1,4 @@
-import type { SegmentResponse, VtonResponse } from './types';
+import type { SegmentResponse, StylingConnection, VtonResponse } from './types';
 
 export function getMlServiceUrl(): string {
   return (process.env.ML_SERVICE_URL || 'http://127.0.0.1:8000').replace(/\/+$/, '');
@@ -46,7 +46,17 @@ export async function callMlSegment(payload: {
 
 export async function callMlVton(payload: {
   personImage?: string | null;
-  garments: Array<{ id: string; name: string; category: string; color: string; silhouette: string; image: string }>;
+  garments: Array<{
+    id: string;
+    instanceId?: string;
+    name: string;
+    category: string;
+    garmentType?: string;
+    color: string;
+    silhouette: string;
+    image: string;
+  }>;
+  connections?: StylingConnection[];
   bodyShape: string;
   height: number;
   chest: number;

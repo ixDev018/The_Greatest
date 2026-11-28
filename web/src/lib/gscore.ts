@@ -1,6 +1,8 @@
+import { hydrateSerializedConnections } from './styling-graph';
 import type {
   CanvasEntry,
   ClothingItem,
+  ConnectionEvaluation,
   FashionRules,
   GarmentCategory,
   GarmentDimensions,
@@ -8,6 +10,7 @@ import type {
   OutfitEvaluation,
   PresetOutfit,
   RankedPreset,
+  StylingConnection,
   UpgradeCandidate,
   UpgradeSuggestions,
   UserAccount,
@@ -260,11 +263,358 @@ export function evaluateSingleGarmentFit(
   };
 }
 
+function evaluateStylingConnections(
+  canvasEntries: Array<CanvasEntry & { item: ClothingItem }>,
+  connections: StylingConnection[],
+  userProfile: UserProfile,
+  rules: FashionRules
+): {
+  diagnostics: ConnectionEvaluation[];
+  techDelta: number;
+  fitDelta: number;
+  hasWaistAnchor: boolean;
+  resolvedLongInseamIds: Set<string>;
+  techNotes: string[];
+  techIssues: string[];
+  fitNotes: string[];
+  fitIssues: string[];
+  failureReasons: { tag: string; text: string }[];
+  itemPenaltyAdd: Record<string, number>;
+} {
+  const entryMap = new Map(canvasEntries.map(e => [e.instanceId, e]));
+  const diagnostics: ConnectionEvaluation[] = [];
+  const techNotes: string[] = [];
+  const techIssues: string[] = [];
+  const fitNotes: string[] = [];
+  const fitIssues: string[] = [];
+  const failureReasons: { tag: string; text: string }[] = [];
+  const itemPenaltyAdd: Record<string, number> = {};
+  const resolvedLongInseamIds = new Set<string>();
+
+  let techDelta = 0;
+  let fitDelta = 0;
+  let hasWaistAnchor = false;
+  const ct = rules.colorTheory || DEFAULT_RULES.colorTheory;
+
+  const addPen = (id: string, amt: number) => {
+    itemPenaltyAdd[id] = (itemPenaltyAdd[id] || 0) + amt;
+  };
+
+  for (const conn of connections) {
+    const src = entryMap.get(conn.sourceInstanceId);
+    const tgt = entryMap.get(conn.targetInstanceId);
+    if (!src || !tgt) continue;
+
+    const mods = conn.modifiers || [];
+    const srcDims = getGarmentDimensionsForSize(src.item, src.selectedSize || src.item.sizeLabel);
+    const tgtDims = getGarmentDimensionsForSize(tgt.item, tgt.selectedSize || tgt.item.sizeLabel);
+    const srcStretch = 1 + (Number(src.item.stretchPct) || 0) / 100;
+
+    if (conn.relation === 'on-top-of') {
+      const srcChest = srcDims.chest;
+      const tgtChest = tgtDims.chest;
+      const srcEff = srcChest ? +(srcChest * srcStretch).toFixed(1) : null;
+      const tighterSilhouette =
+        src.item.silhouette === 'fitted' && (tgt.item.silhouette === 'relaxed' || tgt.item.silhouette === 'oversized');
+      const chestBlocked =
+        srcChest && tgtChest
+          ? srcChest < tgtChest - 2 || (tighterSilhouette && srcChest < tgtChest + 1)
+          : tighterSilhouette;
+
+      if (chestBlocked) {
+        const deficit = srcChest && tgtChest ? +(tgtChest - srcChest).toFixed(1) : 4;
+        const severe = deficit >= 8 && (src.item.stretchPct || 0) < 12;
+
+        // Check if sizing up the outer garment solves clearance
+        let suggestedSize: string | undefined;
+        if (src.item.sizeChart && tgtChest) {
+          const bigger = Object.entries(src.item.sizeChart)
+            .filter(([, d]) => (d.chest || 0) >= tgtChest + 1)
+            .sort((a, b) => (a[1].chest || 0) - (b[1].chest || 0))[0];
+          if (bigger && bigger[0] !== src.selectedSize) {
+            suggestedSize = bigger[0];
+          }
+        }
+
+        const quickFix: ConnectionEvaluation['quickFix'] = suggestedSize
+          ? {
+              label: `Size ${src.item.name.split(' ').slice(0, 2).join(' ')} up to ${suggestedSize}`,
+              action: 'size-up',
+              suggestedSize,
+              targetInstanceId: src.instanceId,
+            }
+          : src.item.category === 'outerwear'
+            ? { label: 'Switch to Open Over', action: 'change-relation', targetRelation: 'worn-open-over' }
+            : { label: 'Drape Over Shoulders', action: 'change-relation', targetRelation: 'draped-over' };
+
+        const status = severe ? 'conflict' : 'caution';
+        const delta = severe ? -8 : -4;
+        fitDelta += delta;
+        addPen(src.instanceId, severe ? 16 : 8);
+
+        const detail = `${src.item.name} (${srcChest}cm raw${srcEff ? ` / ${srcEff}cm stretch` : ''}) over ${tgt.item.name} (${tgtChest}cm ${tgt.item.silhouette}) risks underarm/chest bunching.`;
+        diagnostics.push({
+          connectionId: conn.id,
+          status,
+          scoreDelta: delta,
+          label: severe ? 'Layer Bulk Conflict' : 'Snug Over-Layer',
+          detail,
+          quickFix,
+        });
+        fitIssues.push(`Layering: ${detail}`);
+        if (severe) failureReasons.push({ tag: 'FIT', text: detail });
+      } else {
+        const clearance = srcChest && tgtChest ? +(srcChest - tgtChest).toFixed(1) : null;
+        const hasPeek = mods.includes('hem-peek') || mods.includes('collar-peek') || mods.includes('cuff-peek');
+        const bonus = hasPeek ? 5 : 3;
+        techDelta += bonus;
+        const peekText = hasPeek ? ` with intentional ${mods.filter(m => m.endsWith('-peek')).join(' & ')}` : '';
+        const detail = `Clean layer stack: ${src.item.name} over ${tgt.item.name}${clearance !== null && clearance >= 0 ? ` (+${clearance}cm clearance)` : ''}${peekText}.`;
+        diagnostics.push({
+          connectionId: conn.id,
+          status: 'bonus',
+          scoreDelta: bonus,
+          label: hasPeek ? 'Editorial Stack + Peek' : 'Clean Layer Stack',
+          detail,
+        });
+        techNotes.push(detail);
+      }
+    } else if (conn.relation === 'worn-open-over') {
+      const bonus = 5;
+      techDelta += bonus;
+      const detail = `Open framing: ${src.item.name} worn open over ${tgt.item.name} builds a clean vertical column with zero chest pull.`;
+      diagnostics.push({
+        connectionId: conn.id,
+        status: 'bonus',
+        scoreDelta: bonus,
+        label: 'Vertical Column Frame',
+        detail,
+      });
+      techNotes.push(detail);
+    } else if (conn.relation === 'draped-over') {
+      const bonus = 5;
+      techDelta += bonus;
+      const detail = `Editorial drape: ${src.item.name} draped over ${tgt.item.name} adds dimension with zero sizing friction.`;
+      diagnostics.push({
+        connectionId: conn.id,
+        status: 'bonus',
+        scoreDelta: bonus,
+        label: 'Shoulder Drape',
+        detail,
+      });
+      techNotes.push(detail);
+    } else if (conn.relation === 'tied-at-waist') {
+      hasWaistAnchor = true;
+      const bonus = 5;
+      techDelta += bonus;
+      const detail = `Waist cinch: ${src.item.name} tied at the waist creates deliberate 1:2 separation.`;
+      diagnostics.push({
+        connectionId: conn.id,
+        status: 'bonus',
+        scoreDelta: bonus,
+        label: 'Waist Break Cinch',
+        detail,
+      });
+      techNotes.push(detail);
+    } else if (conn.relation === 'tucked-into') {
+      hasWaistAnchor = true;
+      const botWaistEase = tgtDims.waist && userProfile.waist ? tgtDims.waist - userProfile.waist : 6;
+      const bulkyTop = src.item.garmentType === 'hoodie' || (src.item.silhouette === 'oversized' && botWaistEase < 4);
+      if (bulkyTop) {
+        const delta = -4;
+        fitDelta += delta;
+        const detail = `Heavy full tuck: ${src.item.name} may bunch inside ${tgt.item.name} waistband — switch to a French Tuck.`;
+        diagnostics.push({
+          connectionId: conn.id,
+          status: 'caution',
+          scoreDelta: delta,
+          label: 'Waistband Bulk Risk',
+          detail,
+          quickFix: { label: 'Switch to French Tuck', action: 'change-relation', targetRelation: 'french-tuck' },
+        });
+        fitIssues.push(detail);
+      } else {
+        const bonus = 6;
+        techDelta += bonus;
+        const detail = `Full tuck: ${src.item.name} tucked into ${tgt.item.name} defines your ${userProfile.waist}cm waist for a 1:2 ratio.`;
+        diagnostics.push({
+          connectionId: conn.id,
+          status: 'bonus',
+          scoreDelta: bonus,
+          label: '1:2 Waist Ratio',
+          detail,
+        });
+        techNotes.push(detail);
+      }
+    } else if (conn.relation === 'french-tuck') {
+      hasWaistAnchor = true;
+      const bonus = 6;
+      techDelta += bonus;
+      const detail = `French tuck: ${src.item.name} front-tucked into ${tgt.item.name} defines the waistline while preserving fluid drape.`;
+      diagnostics.push({
+        connectionId: conn.id,
+        status: 'bonus',
+        scoreDelta: bonus,
+        label: 'French Tuck Ratio',
+        detail,
+      });
+      techNotes.push(detail);
+    } else if (conn.relation === 'untucked-over') {
+      if (src.item.silhouette === 'oversized' && tgt.item.silhouette === 'oversized') {
+        const delta = -3;
+        techDelta += delta;
+        const detail = `Untucked oversized ${src.item.name} over wide ${tgt.item.name} obscures waistline definition.`;
+        diagnostics.push({
+          connectionId: conn.id,
+          status: 'caution',
+          scoreDelta: delta,
+          label: 'Hidden Waistline',
+          detail,
+          quickFix: { label: 'Switch to French Tuck', action: 'change-relation', targetRelation: 'french-tuck' },
+        });
+        techIssues.push(detail);
+      } else {
+        const bonus = 2;
+        techDelta += bonus;
+        const detail = `Clean untucked break over ${tgt.item.name}.`;
+        diagnostics.push({
+          connectionId: conn.id,
+          status: 'valid',
+          scoreDelta: bonus,
+          label: 'Clean Untucked Line',
+          detail,
+        });
+      }
+    } else if (conn.relation === 'belted-over') {
+      hasWaistAnchor = true;
+      const bonus = 7;
+      techDelta += bonus;
+      const detail = `Structured cinch: ${src.item.name} belted over ${tgt.item.name} locks in architectural ${userProfile.bodyShape} waist framing.`;
+      diagnostics.push({
+        connectionId: conn.id,
+        status: 'bonus',
+        scoreDelta: bonus,
+        label: 'Architectural Cinch',
+        detail,
+      });
+      techNotes.push(detail);
+    } else if (conn.relation === 'cuffed-above') {
+      resolvedLongInseamIds.add(src.instanceId);
+      const inseamDiff = srcDims.inseam && userProfile.inseam ? srcDims.inseam - userProfile.inseam : 0;
+      const bonus = inseamDiff > 4 ? 6 : 4;
+      techDelta += bonus;
+      const detail =
+        inseamDiff > 4
+          ? `Cuffed hem resolves +${inseamDiff}cm excess inseam cleanly above ${tgt.item.name}.`
+          : `Crisp cuff above ${tgt.item.name} highlights ankle break and footwear silhouette.`;
+      diagnostics.push({
+        connectionId: conn.id,
+        status: 'bonus',
+        scoreDelta: bonus,
+        label: inseamDiff > 4 ? 'Inseam Resolved' : 'Clean Ankle Break',
+        detail,
+      });
+      fitNotes.push(detail);
+    } else if (conn.relation === 'tucked-into-boots') {
+      if (src.item.silhouette === 'oversized') {
+        const delta = -4;
+        techDelta += delta;
+        const detail = `Oversized ${src.item.name} tucked into ${tgt.item.name} risks heavy knee bunching — let the hem drape over.`;
+        diagnostics.push({
+          connectionId: conn.id,
+          status: 'caution',
+          scoreDelta: delta,
+          label: 'Boot Shaft Bunching',
+          detail,
+          quickFix: { label: 'Switch to Full Break', action: 'change-relation', targetRelation: 'draped-over-shoe' },
+        });
+        techIssues.push(detail);
+      } else {
+        const bonus = 4;
+        techDelta += bonus;
+        const detail = `${src.item.name} tapers cleanly into ${tgt.item.name} shaft.`;
+        diagnostics.push({
+          connectionId: conn.id,
+          status: 'bonus',
+          scoreDelta: bonus,
+          label: 'Clean Boot Tuck',
+          detail,
+        });
+        techNotes.push(detail);
+      }
+    } else if (conn.relation === 'draped-over-shoe') {
+      const isFluid = src.item.silhouette === 'relaxed' || src.item.silhouette === 'oversized';
+      const bonus = isFluid ? 4 : 2;
+      techDelta += bonus;
+      const detail = isFluid
+        ? `Fluid full-break drape over ${tgt.item.name} elongates the leg line.`
+        : `Classic slight break over ${tgt.item.name}.`;
+      diagnostics.push({
+        connectionId: conn.id,
+        status: isFluid ? 'bonus' : 'valid',
+        scoreDelta: bonus,
+        label: isFluid ? 'Architectural Break' : 'Classic Break',
+        detail,
+      });
+      if (isFluid) techNotes.push(detail);
+    } else if (conn.relation === 'paired-with') {
+      if (pairMatches(ct.clashingPairs, src.item.color, tgt.item.color)) {
+        const delta = -5;
+        techDelta += delta;
+        const detail = `Direct accent clash between ${src.item.color} ${src.item.name} and ${tgt.item.color} ${tgt.item.name}.`;
+        diagnostics.push({
+          connectionId: conn.id,
+          status: 'conflict',
+          scoreDelta: delta,
+          label: 'Accent Clash',
+          detail,
+        });
+      } else if (src.item.color === tgt.item.color || mods.includes('color-echo')) {
+        const bonus = 3;
+        techDelta += bonus;
+        const detail = `Color echo: ${src.item.name} anchors the look directly with ${tgt.item.name}.`;
+        diagnostics.push({
+          connectionId: conn.id,
+          status: 'bonus',
+          scoreDelta: bonus,
+          label: 'Color Sandwich Echo',
+          detail,
+        });
+        techNotes.push(detail);
+      } else {
+        diagnostics.push({
+          connectionId: conn.id,
+          status: 'valid',
+          scoreDelta: 1,
+          label: 'Styled Pairing',
+          detail: `${src.item.name} intentionally paired with ${tgt.item.name}.`,
+        });
+        techDelta += 1;
+      }
+    }
+  }
+
+  return {
+    diagnostics,
+    techDelta: Math.max(-18, Math.min(14, techDelta)),
+    fitDelta: Math.max(-18, Math.min(8, fitDelta)),
+    hasWaistAnchor,
+    resolvedLongInseamIds,
+    techNotes,
+    techIssues,
+    fitNotes,
+    fitIssues,
+    failureReasons,
+    itemPenaltyAdd,
+  };
+}
+
 export function evaluateOutfit(
   canvasEntries: Array<CanvasEntry & { item: ClothingItem }>,
   userProfile: UserProfile,
   occasionKey: string,
-  rules: FashionRules = DEFAULT_RULES
+  rules: FashionRules = DEFAULT_RULES,
+  connections: StylingConnection[] = []
 ): OutfitEvaluation {
   const weights = rules.weights || DEFAULT_RULES.weights;
   const thresholds = rules.thresholds || DEFAULT_RULES.thresholds;
@@ -292,6 +642,12 @@ export function evaluateOutfit(
   const failureReasons: { tag: string; text: string }[] = [];
   const itemPenaltyMap: Record<string, number> = {};
   canvasEntries.forEach(e => { itemPenaltyMap[e.instanceId] = 0; });
+
+  const connEval = evaluateStylingConnections(canvasEntries, connections, userProfile, rules);
+  Object.entries(connEval.itemPenaltyAdd).forEach(([id, pen]) => {
+    itemPenaltyMap[id] = (itemPenaltyMap[id] || 0) + pen;
+  });
+  failureReasons.push(...connEval.failureReasons);
 
   // LAYER 1: TECHNICAL
   let techScore = 74;
@@ -356,12 +712,17 @@ export function evaluateOutfit(
       techScore += sr.balanceBonus ?? 14;
       techNotes.push(`Balanced silhouette: ${sTop} upper + ${sBot} lower builds architectural proportion.`);
     } else if (pairMatches(sr.imbalancedCombos, sTop, sBot)) {
-      techScore -= sr.imbalancePenalty ?? 18;
-      itemPenaltyMap[mainUpper.instanceId] += 14;
-      itemPenaltyMap[mainLower.instanceId] += 14;
-      const msg = `Heavy volume imbalance: ${sTop} upper + ${sBot} lower obscures waistline definition.`;
-      techIssues.push(msg);
-      failureReasons.push({ tag: 'SILHOUETTE', text: msg });
+      if (connEval.hasWaistAnchor) {
+        techScore += 6;
+        techNotes.push(`Waistline styling anchor restores 1:2 balance to ${sTop} upper + ${sBot} lower.`);
+      } else {
+        techScore -= sr.imbalancePenalty ?? 18;
+        itemPenaltyMap[mainUpper.instanceId] += 14;
+        itemPenaltyMap[mainLower.instanceId] += 14;
+        const msg = `Heavy volume imbalance: ${sTop} upper + ${sBot} lower obscures waistline definition.`;
+        techIssues.push(msg);
+        failureReasons.push({ tag: 'SILHOUETTE', text: msg });
+      }
     } else {
       techScore += 4;
       techNotes.push(`Clean ${sTop}/${sBot} silhouette pairing.`);
@@ -375,6 +736,9 @@ export function evaluateOutfit(
   if (cats.has('tops') && cats.has('bottoms') && (cats.has('outerwear') || cats.has('shoes') || cats.has('accessories'))) {
     techScore += 6;
   }
+  techScore += connEval.techDelta;
+  techNotes.push(...connEval.techNotes);
+  techIssues.push(...connEval.techIssues);
   techScore = Math.max(0, Math.min(100, Math.round(techScore)));
 
   // LAYER 2: CONTEXTUAL
@@ -453,7 +817,10 @@ export function evaluateOutfit(
     }
   });
 
-  const fitScore = fitScores.length > 0 ? Math.max(0, Math.min(100, Math.round(fitScores.reduce((a, b) => a + b, 0) / fitScores.length))) : 90;
+  const baseFitScore = fitScores.length > 0 ? Math.round(fitScores.reduce((a, b) => a + b, 0) / fitScores.length) : 90;
+  fitNotes.push(...connEval.fitNotes);
+  fitIssues.push(...connEval.fitIssues);
+  const fitScore = Math.max(0, Math.min(100, baseFitScore + connEval.fitDelta));
 
   const totalWeight = (Number(weights.technical) || 0) + (Number(weights.contextual) || 0) + (Number(weights.physicalFit) || 0) || 1;
   const finalScore = Math.max(
@@ -491,6 +858,7 @@ export function evaluateOutfit(
     failureReasons,
     weakestEntry,
     missingCategories: missingCats,
+    connectionDiagnostics: connEval.diagnostics,
   };
 }
 
@@ -521,7 +889,8 @@ export function getUpgradeSuggestions(
   allItems: ClothingItem[],
   currentUser: UserAccount,
   occasionKey: string,
-  rules: FashionRules = DEFAULT_RULES
+  rules: FashionRules = DEFAULT_RULES,
+  connections: StylingConnection[] = []
 ): UpgradeSuggestions | null {
   if (!canvasEntries || canvasEntries.length === 0) return null;
   const userProfile = currentUser.profile;
@@ -557,7 +926,7 @@ export function getUpgradeSuggestions(
               : e
           )
         : [...canvasEntries, { instanceId: 'sim', itemId: candItem.id, item: candItem, x: 0, y: 0, z: 1, selectedSize: candSize }];
-    return evaluateOutfit(simulated, userProfile, occasionKey, rules).score;
+    return evaluateOutfit(simulated, userProfile, occasionKey, rules, connections).score;
   };
 
   const pool = allItems.filter(i => i.category === targetCategory && !placedIds.has(i.id));
@@ -659,7 +1028,8 @@ export function rankPresetsForUser(
         };
       });
 
-      const evalRes = evaluateOutfit(entries, user.profile, preset.occasion, rules);
+      const presetConns = hydrateSerializedConnections(entries, preset.connections);
+      const evalRes = evaluateOutfit(entries, user.profile, preset.occasion, rules, presetConns);
       const ownedCount = items.filter(i => i.source === 'wardrobe' && i.ownerId === user.id).length;
       const liked = taste.likedPresetIds.includes(preset.id);
 

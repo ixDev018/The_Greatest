@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { getAllItems, getAllPresets, getRules, getUserById } from '@/lib/db';
 import { generateStylistInsights } from '@/lib/insights';
-import type { CanvasEntry, ClothingItem } from '@/lib/types';
+import type { CanvasEntry, ClothingItem, StylingConnection } from '@/lib/types';
 
 export async function POST(req: Request) {
   try {
@@ -12,6 +12,7 @@ export async function POST(req: Request) {
     const allItems = getAllItems();
     const itemMap = new Map(allItems.map(i => [i.id, i]));
     const rawEntries: CanvasEntry[] = Array.isArray(body.canvasItems) ? body.canvasItems : [];
+    const connections: StylingConnection[] = Array.isArray(body.connections) ? body.connections : [];
     const canvasEntries = rawEntries
       .map(e => ({ ...e, item: itemMap.get(e.itemId) }))
       .filter((e): e is CanvasEntry & { item: ClothingItem } => Boolean(e.item));
@@ -19,6 +20,7 @@ export async function POST(req: Request) {
     const insights = await generateStylistInsights({
       prompt: String(body.prompt || ''),
       canvasEntries,
+      connections,
       occasion: String(body.occasion || 'work'),
       user,
       allItems,

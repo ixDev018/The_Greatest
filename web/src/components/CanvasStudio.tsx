@@ -1,18 +1,41 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Box, Layers, Sparkles, SlidersHorizontal, Wand2, Upload, ZoomIn, ZoomOut, Maximize2, Minimize2, Scan } from 'lucide-react';
+import {
+  Box,
+  Layers,
+  Link2,
+  Maximize2,
+  Minimize2,
+  MousePointer2,
+  Scan,
+  SlidersHorizontal,
+  Sparkles,
+  Unlink,
+  Upload,
+  Wand2,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
 import Mannequin3D from './Mannequin3D';
 import InsightsPanel from './InsightsPanel';
 import PresetsShelf from './PresetsShelf';
+import FlatlayConnectorLayer, { type DraftWireState } from './FlatlayConnectorLayer';
 import { COLOR_PALETTE } from '@/lib/svg-studio';
+import {
+  computeStylingGraphSummary,
+  RELATION_CATALOG,
+  type PortSide,
+} from '@/lib/styling-graph';
 import type {
   CanvasEntry,
   ClothingItem,
+  ConnectionEvaluation,
   FashionRules,
   InsightsResponse,
   OutfitEvaluation,
   RankedPreset,
+  StylingConnection,
   UpgradeSuggestions,
   UserAccount,
   VtonResponse,
@@ -24,6 +47,7 @@ interface CanvasStudioProps {
   rules: FashionRules;
   occasion: string;
   canvasEntries: Array<CanvasEntry & { item: ClothingItem }>;
+  connections: StylingConnection[];
   evalResult: OutfitEvaluation;
   upgrades: UpgradeSuggestions | null;
   presets: RankedPreset[];
@@ -36,6 +60,15 @@ interface CanvasStudioProps {
   onRemoveItem: (instanceId: string) => void;
   onMoveItem: (instanceId: string, x: number, y: number, z: number) => void;
   onChangeSize: (instanceId: string, newSize: string) => void;
+  onAddConnection: (sourceInstanceId: string, targetInstanceId: string) => string | null;
+  onUpdateConnection: (
+    id: string,
+    patch: Partial<Pick<StylingConnection, 'relation' | 'modifiers' | 'note'>>
+  ) => void;
+  onFlipConnection: (id: string) => void;
+  onDeleteConnection: (id: string) => void;
+  onClearConnections: () => void;
+  onAutoWire: () => void;
   onAutoArrange: () => void;
   onClearCanvas: () => void;
   onLoadDemoFit: (mode: 'low' | 'high') => void;
@@ -118,6 +151,7 @@ export default function CanvasStudio({
   rules,
   occasion,
   canvasEntries,
+  connections,
   evalResult,
   upgrades,
   presets,
@@ -130,6 +164,12 @@ export default function CanvasStudio({
   onRemoveItem,
   onMoveItem,
   onChangeSize,
+  onAddConnection,
+  onUpdateConnection,
+  onFlipConnection,
+  onDeleteConnection,
+  onClearConnections,
+  onAutoWire,
   onAutoArrange,
   onClearCanvas,
   onLoadDemoFit,
@@ -151,19 +191,42 @@ export default function CanvasStudio({
   const [search, setSearch] = useState('');
   const [mobileCatalogOpen, setMobileCatalogOpen] = useState(false);
 
-  // Drag-and-drop & Flexible 2D Artboard (Zoom / Pan / Expand) state
+  // Drag-and-drop & Flexible 2D Artboard (Zoom / Pan / Expand / Chain Connectors) state
   const ARTBOARD_W = 1400;
   const ARTBOARD_H = 960;
   const CARD_W = 152;
-  const CARD_H = 186;
+  const CARD_H = 192;
 
   const [dropActive, setDropActive] = useState(false);
   const [zoom2d, setZoom2d] = useState(0.85);
   const [pan2d, setPan2d] = useState({ x: 16, y: 20 });
   const [panning2d, setPanning2d] = useState(false);
   const [expanded2d, setExpanded2d] = useState(false);
+  const [toolMode, setToolMode] = useState<'move' | 'connect'>('move');
+  const [chainFromId, setChainFromId] = useState<string | null>(null);
+  const [activeConnectionId, setActiveConnectionId] = useState<string | null>(null);
+  const [draftWire, setDraftWire] = useState<DraftWireState | null>(null);
+  const [livePositions, setLivePositions] = useState<Record<string, { x: number; y: number }>>({});
   const draggedItemIdRef = useRef<string | null>(null);
   const canvasBoxRef = useRef<HTMLDivElement | null>(null);
+
+  const graphSummary = useMemo(
+    () => computeStylingGraphSummary(canvasEntries, connections),
+    [canvasEntries, connections]
+  );
+
+  // Clear selection if connection was deleted externally
+  useEffect(() => {
+    if (activeConnectionId && !connections.some(c => c.id === activeConnectionId)) {
+      setActiveConnectionId(null);
+    }
+  }, [connections, activeConnectionId]);
+
+  useEffect(() => {
+    if (chainFromId && !canvasEntries.some(e => e.instanceId === chainFromId)) {
+      setChainFromId(null);
+    }
+  }, [canvasEntries, chainFromId]);
 
   const fitAll2d = useCallback(() => {
     const box = canvasBoxRef.current;
@@ -239,13 +302,36 @@ export default function CanvasStudio({
   }, [viewMode, expanded2d]);
 
   useEffect(() => {
-    if (!expanded2d) return;
+    if (viewMode !== '2d') return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setExpanded2d(false);
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')) {
+        return;
+      }
+      if (e.key === 'Escape') {
+        if (draftWire) {
+          setDraftWire(null);
+        } else if (chainFromId) {
+          setChainFromId(null);
+        } else if (activeConnectionId) {
+          setActiveConnectionId(null);
+        } else if (expanded2d) {
+          setExpanded2d(false);
+        }
+      } else if (e.key === 'v' || e.key === 'V') {
+        setToolMode('move');
+        setChainFromId(null);
+      } else if (e.key === 'c' || e.key === 'C') {
+        setToolMode(m => (m === 'connect' ? 'move' : 'connect'));
+        setChainFromId(null);
+      } else if ((e.key === 'Delete' || e.key === 'Backspace') && activeConnectionId) {
+        onDeleteConnection(activeConnectionId);
+        setActiveConnectionId(null);
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [expanded2d]);
+  }, [viewMode, expanded2d, draftWire, chainFromId, activeConnectionId, onDeleteConnection]);
 
   // VTON Try-On state
   const [vtonPersonImg, setVtonPersonImg] = useState<string | null>(null);
@@ -314,6 +400,8 @@ export default function CanvasStudio({
   // Drag empty background on 2D artboard to pan smoothly (mouse & touch)
   const handleCanvasPanStart = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button && e.button !== 0) return;
+    setActiveConnectionId(null);
+    setChainFromId(null);
     const startX = e.clientX;
     const startY = e.clientY;
     const origPan = { ...pan2d };
@@ -336,10 +424,91 @@ export default function CanvasStudio({
     window.addEventListener('pointercancel', onUp);
   };
 
-  // Smooth zoom-aware mouse + touch repositioning across the full 1400x960 artboard
+  // Drag from any magnetic card port to chain two garments together
+  const handlePortPointerDown = (
+    e: React.PointerEvent<HTMLButtonElement>,
+    sourceInstanceId: string,
+    sourceSide: PortSide
+  ) => {
+    e.stopPropagation();
+    if (e.button && e.button !== 0) return;
+    const box = canvasBoxRef.current;
+    if (!box) return;
+
+    setActiveConnectionId(null);
+    setChainFromId(null);
+
+    const toWorld = (clientX: number, clientY: number) => {
+      const rect = box.getBoundingClientRect();
+      const { zoom, pan } = zoomStateRef.current;
+      return {
+        x: (clientX - rect.left - pan.x) / zoom,
+        y: (clientY - rect.top - pan.y) / zoom,
+      };
+    };
+
+    const hitTarget = (wx: number, wy: number): string | null => {
+      const pad = 16;
+      for (let i = canvasEntries.length - 1; i >= 0; i--) {
+        const cand = canvasEntries[i];
+        if (cand.instanceId === sourceInstanceId) continue;
+        const cx = livePositions[cand.instanceId]?.x ?? cand.x;
+        const cy = livePositions[cand.instanceId]?.y ?? cand.y;
+        if (wx >= cx - pad && wx <= cx + CARD_W + pad && wy >= cy - pad && wy <= cy + CARD_H + pad) {
+          return cand.instanceId;
+        }
+      }
+      return null;
+    };
+
+    const startPt = toWorld(e.clientX, e.clientY);
+    let currentHover: string | null = null;
+    setDraftWire({ sourceInstanceId, sourceSide, x: startPt.x, y: startPt.y, hoverTargetId: null });
+
+    const onMove = (ev: PointerEvent) => {
+      const pt = toWorld(ev.clientX, ev.clientY);
+      currentHover = hitTarget(pt.x, pt.y);
+      setDraftWire({ sourceInstanceId, sourceSide, x: pt.x, y: pt.y, hoverTargetId: currentHover });
+    };
+
+    const onUp = (ev: PointerEvent) => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      const pt = toWorld(ev.clientX, ev.clientY);
+      const targetId = hitTarget(pt.x, pt.y) || currentHover;
+      setDraftWire(null);
+      if (targetId && targetId !== sourceInstanceId) {
+        const createdId = onAddConnection(sourceInstanceId, targetId);
+        if (createdId) setActiveConnectionId(createdId);
+      }
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  };
+
+  // Smooth zoom-aware mouse + touch repositioning with real-time 60fps wire tracking
   const handleNodePointerDown = (e: React.PointerEvent<HTMLDivElement>, entry: CanvasEntry) => {
     e.stopPropagation();
     if (e.button && e.button !== 0) return;
+
+    // Click-to-Chain mode (or active chain head)
+    if (toolMode === 'connect' || chainFromId) {
+      if (!chainFromId) {
+        setActiveConnectionId(null);
+        setChainFromId(entry.instanceId);
+      } else if (chainFromId === entry.instanceId) {
+        setChainFromId(null);
+      } else {
+        const createdId = onAddConnection(chainFromId, entry.instanceId);
+        setChainFromId(null);
+        if (createdId) setActiveConnectionId(createdId);
+      }
+      return;
+    }
+
     const node = e.currentTarget;
     const startX = e.clientX;
     const startY = e.clientY;
@@ -350,27 +519,51 @@ export default function CanvasStudio({
     node.setPointerCapture?.(e.pointerId);
     let lastX = origX;
     let lastY = origY;
+    let rafId = 0;
 
     const onMove = (ev: PointerEvent) => {
-      const dx = (ev.clientX - startX) / zoom2d;
-      const dy = (ev.clientY - startY) / zoom2d;
+      const dx = (ev.clientX - startX) / zoomStateRef.current.zoom;
+      const dy = (ev.clientY - startY) / zoomStateRef.current.zoom;
       lastX = Math.max(12, Math.min(ARTBOARD_W - CARD_W - 12, Math.round(origX + dx)));
       lastY = Math.max(16, Math.min(ARTBOARD_H - CARD_H - 12, Math.round(origY + dy)));
       node.style.left = `${lastX}px`;
       node.style.top = `${lastY}px`;
       node.style.zIndex = String(maxZ);
+      if (!rafId) {
+        rafId = requestAnimationFrame(() => {
+          rafId = 0;
+          setLivePositions(prev => ({ ...prev, [entry.instanceId]: { x: lastX, y: lastY } }));
+        });
+      }
     };
 
     const onUp = () => {
+      if (rafId) cancelAnimationFrame(rafId);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);
+      setLivePositions(prev => {
+        if (!(entry.instanceId in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[entry.instanceId];
+        return copy;
+      });
       onMoveItem(entry.instanceId, lastX, lastY, maxZ);
     };
 
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onUp);
+  };
+
+  const handleApplyQuickFix = (connId: string, fix: NonNullable<ConnectionEvaluation['quickFix']>) => {
+    if (fix.action === 'change-relation' && fix.targetRelation) {
+      onUpdateConnection(connId, { relation: fix.targetRelation });
+    } else if (fix.action === 'flip-direction') {
+      onFlipConnection(connId);
+    } else if (fix.action === 'size-up' && fix.targetInstanceId && fix.suggestedSize) {
+      onChangeSize(fix.targetInstanceId, fix.suggestedSize);
+    }
   };
 
   const handleRunVton = async () => {
@@ -385,12 +578,15 @@ export default function CanvasStudio({
           personImage: vtonPersonImg,
           garments: canvasEntries.map(e => ({
             id: e.item.id,
+            instanceId: e.instanceId,
             name: e.item.name,
             category: e.item.category,
+            garmentType: e.item.garmentType,
             color: e.item.color,
             silhouette: e.item.silhouette,
             image: e.item.image,
           })),
+          connections,
         }),
       });
       if (res.ok) {
@@ -620,7 +816,7 @@ export default function CanvasStudio({
             </div>
 
             <div className="flex items-center justify-between text-[10px] font-mono text-neutral-500">
-              <span>{sidebarItems.length} ITEMS • DRAG OR + ADD</span>
+              <span>{sidebarItems.length} {sidebarItems.length === 1 ? 'ITEM' : 'ITEMS'} • DRAG OR + ADD</span>
               {(catFilter !== 'all' || colorFilter !== 'all' || vibeFilter !== 'all' || search) && (
                 <button
                   type="button"
@@ -638,69 +834,73 @@ export default function CanvasStudio({
             </div>
           </div>
 
-          <div className="p-3 overflow-y-auto grid grid-cols-2 gap-2.5 flex-1 min-h-[260px]">
+          <div className="p-3 overflow-y-auto flex-1 min-h-[260px]">
             {sidebarItems.length === 0 ? (
-              <div className="col-span-2 py-12 text-center text-xs text-neutral-500">
+              <div className="py-12 text-center text-xs text-neutral-500">
                 No matching garments found. Try switching tabs or clearing filters.
               </div>
             ) : (
-              sidebarItems.map(item => {
-                const hex = COLOR_PALETTE[item.color]?.hex || '#18181B';
-                return (
-                  <div
-                    key={item.id}
-                    draggable
-                    onDragStart={e => {
-                      draggedItemIdRef.current = item.id;
-                      e.dataTransfer.setData('text/plain', item.id);
-                      e.dataTransfer.effectAllowed = 'copy';
-                    }}
-                    className="group bg-white border border-hairline hover:border-obsidian p-2.5 flex flex-col justify-between cursor-grab active:cursor-grabbing transition-all"
-                  >
-                    <div className="flex items-center justify-between gap-1 text-[8px] font-mono uppercase">
-                      <span
-                        className={`px-1 py-0.5 ${
-                          item.source === 'wardrobe'
-                            ? 'bg-obsidian text-white'
-                            : item.brand === 'UNIQLO'
-                              ? 'bg-[#ED1C24] text-white font-bold'
-                              : item.source === 'preloved'
-                                ? 'bg-vermilion/15 text-vermilion font-bold'
-                                : 'bg-alabaster text-obsidian'
-                        }`}
-                      >
-                        {item.source === 'wardrobe' ? 'UPLOADED' : item.brand.split(' ')[0]}
-                      </span>
-                      {item.boosted && item.source === 'brand' && <span className="text-vermilion font-bold">★</span>}
-                    </div>
-                    <div className="my-2 h-20 flex items-center justify-center bg-chalk/70 p-1">
-                      <img src={item.image} alt={item.name} className="max-h-16 object-contain garment-cutout-shadow pointer-events-none" />
-                    </div>
-                    <div>
-                      <div className="text-[11px] font-semibold leading-tight line-clamp-2">{item.name}</div>
-                      <div className="flex items-center justify-between mt-1 text-[10px] font-mono text-neutral-500">
-                        <span className="flex items-center gap-1 capitalize truncate">
-                          <span className="w-2 h-2 rounded-full border border-black/20 shrink-0" style={{ background: hex }} />
-                          {item.vibe}
-                        </span>
-                        <span className="font-bold text-obsidian">{item.price === 0 ? 'OWNED' : `$${item.price}`}</span>
-                      </div>
-                      <div className="flex items-center justify-between mt-2 pt-1.5 border-t border-hairline/70">
-                        <span className="text-[9px] font-mono text-neutral-400">
-                          {item.sizeLabel} • {item.stretchPct}%
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => onAddItem(item.id)}
-                          className="text-[10px] font-mono uppercase px-2 py-0.5 bg-obsidian text-white hover:bg-vermilion transition-colors"
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-2 auto-rows-[220px] gap-2.5 content-start items-start">
+                {sidebarItems.map(item => {
+                  const hex = COLOR_PALETTE[item.color]?.hex || '#18181B';
+                  return (
+                    <div
+                      key={item.id}
+                      draggable
+                      onDragStart={e => {
+                        draggedItemIdRef.current = item.id;
+                        e.dataTransfer.setData('text/plain', item.id);
+                        e.dataTransfer.effectAllowed = 'copy';
+                      }}
+                      className="group h-[220px] w-full min-w-0 bg-white border border-hairline hover:border-obsidian p-2.5 flex flex-col cursor-grab active:cursor-grabbing transition-all"
+                    >
+                      <div className="h-4 shrink-0 flex items-center justify-between gap-1 text-[8px] font-mono uppercase">
+                        <span
+                          className={`px-1 py-0.5 truncate max-w-[85%] ${
+                            item.source === 'wardrobe'
+                              ? 'bg-obsidian text-white'
+                              : item.brand === 'UNIQLO'
+                                ? 'bg-[#ED1C24] text-white font-bold'
+                                : item.source === 'preloved'
+                                  ? 'bg-vermilion/15 text-vermilion font-bold'
+                                  : 'bg-alabaster text-obsidian'
+                          }`}
                         >
-                          + Add
-                        </button>
+                          {item.source === 'wardrobe' ? 'UPLOADED' : item.brand.split(' ')[0]}
+                        </span>
+                        {item.boosted && item.source === 'brand' && <span className="text-vermilion font-bold shrink-0">★</span>}
+                      </div>
+                      <div className="my-2 h-[84px] shrink-0 flex items-center justify-center bg-chalk/70 p-1.5">
+                        <img src={item.image} alt={item.name} className="max-h-[70px] max-w-full object-contain garment-cutout-shadow pointer-events-none" />
+                      </div>
+                      <div className="flex-1 min-h-0 flex flex-col justify-between">
+                        <div>
+                          <div className="text-[11px] font-semibold leading-[1.25] line-clamp-2">{item.name}</div>
+                          <div className="flex items-center justify-between gap-1 mt-1 text-[10px] font-mono text-neutral-500">
+                            <span className="flex items-center gap-1 capitalize truncate min-w-0">
+                              <span className="w-2 h-2 rounded-full border border-black/20 shrink-0" style={{ background: hex }} />
+                              <span className="truncate">{item.vibe}</span>
+                            </span>
+                            <span className="font-bold text-obsidian shrink-0">{item.price === 0 ? 'OWNED' : `$${item.price}`}</span>
+                          </div>
+                        </div>
+                        <div className="flex items-center justify-between gap-1 pt-1.5 border-t border-hairline/70">
+                          <span className="text-[9px] font-mono text-neutral-400 truncate">
+                            {item.sizeLabel} • {item.stretchPct}%
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => onAddItem(item.id)}
+                            className="shrink-0 text-[10px] font-mono uppercase px-2 py-0.5 bg-obsidian text-white hover:bg-vermilion transition-colors"
+                          >
+                            + Add
+                          </button>
+                        </div>
                       </div>
                     </div>
-                  </div>
-                );
-              })
+                  );
+                })}
+              </div>
             )}
           </div>
         </aside>
@@ -782,13 +982,14 @@ export default function CanvasStudio({
             {viewMode === '3d' && (
               <Mannequin3D
                 entries={canvasEntries}
+                connections={connections}
                 userProfile={user.profile}
                 itemFits={evalResult.layers.physicalFit.itemFits}
                 onRemoveItem={onRemoveItem}
               />
             )}
 
-            {/* MODE 2: FLEXIBLE, ZOOMABLE, EXPANDABLE 2D FLATLAY ARTBOARD */}
+            {/* MODE 2: FLEXIBLE, ZOOMABLE, EXPANDABLE 2D FLATLAY ARTBOARD + STYLING CHAIN */}
             {viewMode === '2d' && (
               <div
                 ref={canvasBoxRef}
@@ -797,18 +998,94 @@ export default function CanvasStudio({
                   expanded2d
                     ? 'fixed inset-4 sm:inset-6 z-50 border-2 border-obsidian shadow-2xl'
                     : 'relative w-full h-[500px] sm:h-[600px] xl:h-[640px]'
-                } ${dropActive ? 'drop-active' : ''} ${panning2d ? 'cursor-grabbing' : 'cursor-grab'}`}
+                } ${dropActive ? 'drop-active' : ''} ${
+                  toolMode === 'connect' || chainFromId
+                    ? 'cursor-crosshair'
+                    : panning2d
+                      ? 'cursor-grabbing'
+                      : 'cursor-grab'
+                }`}
                 style={{
                   backgroundPosition: `${pan2d.x}px ${pan2d.y}px`,
                   backgroundSize: `${Math.max(12, Math.round(22 * zoom2d))}px ${Math.max(12, Math.round(22 * zoom2d))}px`,
                 }}
               >
-                {/* Top-Left Artboard Header */}
-                <div className="absolute top-3 left-3.5 z-20 pointer-events-none flex items-center gap-2">
-                  <span className="bg-white/90 backdrop-blur border border-obsidian/15 px-2 py-1 font-mono text-[10px] uppercase tracking-[0.18em] text-obsidian">
-                    2D FLATLAY ARTBOARD • {canvasEntries.length} PIECE{canvasEntries.length === 1 ? '' : 'S'}
+                {/* Top-Left Artboard Header & Chain Mode Controls */}
+                <div
+                  onPointerDown={e => e.stopPropagation()}
+                  className="absolute top-3 left-3 z-20 flex flex-wrap items-center gap-1.5"
+                >
+                  <span className="bg-white/95 backdrop-blur border border-obsidian/20 px-2 py-1 font-mono text-[10px] uppercase tracking-[0.16em] text-obsidian">
+                    2D FLATLAY • {canvasEntries.length} PIECE{canvasEntries.length === 1 ? '' : 'S'} • {connections.length} LINK{connections.length === 1 ? '' : 'S'}
                   </span>
+                  <div className="inline-flex bg-white/95 backdrop-blur border border-obsidian/25 p-0.5 shadow-sm">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setToolMode('move');
+                        setChainFromId(null);
+                      }}
+                      title="Move & Pan Mode (V)"
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 font-mono text-[9px] uppercase transition-colors ${
+                        toolMode === 'move' ? 'bg-obsidian text-white font-bold' : 'text-obsidian hover:bg-alabaster'
+                      }`}
+                    >
+                      <MousePointer2 className="w-3 h-3" /> Move
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setToolMode('connect');
+                        setActiveConnectionId(null);
+                      }}
+                      title="Chain Connect Mode (C) — click two garments to link them"
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 font-mono text-[9px] uppercase transition-colors ${
+                        toolMode === 'connect' ? 'bg-vermilion text-white font-bold' : 'text-obsidian hover:bg-alabaster'
+                      }`}
+                    >
+                      <Link2 className="w-3 h-3" /> Chain
+                    </button>
+                  </div>
+                  {canvasEntries.length >= 2 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onAutoWire();
+                        setActiveConnectionId(null);
+                        setTimeout(() => fitAllRef.current(), 40);
+                      }}
+                      title="Automatically build a smart configurable styling chain for all garments"
+                      className="inline-flex items-center gap-1 bg-white/95 hover:bg-obsidian hover:text-white border border-obsidian/25 px-2 py-1 font-mono text-[9px] uppercase font-semibold shadow-sm transition-colors"
+                    >
+                      <Sparkles className="w-3 h-3 text-vermilion" /> Auto-Chain
+                    </button>
+                  )}
+                  {connections.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClearConnections();
+                        setActiveConnectionId(null);
+                      }}
+                      title="Remove all connectors"
+                      className="inline-flex items-center gap-1 bg-white/95 hover:bg-crimson hover:text-white border border-obsidian/20 px-1.5 py-1 font-mono text-[9px] uppercase text-neutral-600 transition-colors"
+                    >
+                      <Unlink className="w-3 h-3" />
+                    </button>
+                  )}
                 </div>
+
+                {/* Live Chain-Connect Instruction Banner */}
+                {(chainFromId || toolMode === 'connect') && canvasEntries.length >= 2 && (
+                  <div className="absolute top-12 left-3 z-20 pointer-events-none">
+                    <span className="inline-flex items-center gap-1.5 bg-vermilion text-white px-2.5 py-1 font-mono text-[9px] uppercase tracking-wider shadow">
+                      <Link2 className="w-3 h-3" />
+                      {chainFromId
+                        ? `Now click target piece to connect from "${canvasEntries.find(e => e.instanceId === chainFromId)?.item.name.split(' ').slice(0, 3).join(' ')}" (Esc to cancel)`
+                        : 'Chain Mode: Click source garment, then target garment — or drag any card port dot'}
+                    </span>
+                  </div>
+                )}
 
                 {/* Top-Right Zoom / Fit-All / Expand Controls */}
                 <div
@@ -865,7 +1142,7 @@ export default function CanvasStudio({
                   <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center pointer-events-none">
                     <div className="font-editorial text-3xl font-bold">Drag Garments Here</div>
                     <p className="text-xs text-neutral-500 max-w-sm mt-2">
-                      Mix pieces from My Wardrobe, Official Brands, and Pre-Loved. Zoom out, pan, or expand fullscreen for unlimited styling room.
+                      Mix pieces from My Wardrobe, Official Brands, and Pre-Loved. Chain pieces together with configurable links (&ldquo;On Top Of&rdquo;, &ldquo;French Tuck&rdquo;, &ldquo;Draped Over&rdquo;) to drive G-Score &amp; 3D Mannequin layering.
                     </p>
                   </div>
                 ) : (
@@ -879,30 +1156,146 @@ export default function CanvasStudio({
                     }}
                     className="relative"
                   >
+                    {/* Configurable Chain Connector Wires, Midpoint Pills & Approach Popover */}
+                    <FlatlayConnectorLayer
+                      artboardW={ARTBOARD_W}
+                      artboardH={ARTBOARD_H}
+                      cardW={CARD_W}
+                      cardH={CARD_H}
+                      entries={canvasEntries}
+                      livePositions={livePositions}
+                      connections={connections}
+                      diagnostics={evalResult.connectionDiagnostics || []}
+                      activeConnectionId={activeConnectionId}
+                      draftWire={draftWire}
+                      onSelectConnection={setActiveConnectionId}
+                      onUpdateConnection={onUpdateConnection}
+                      onFlipConnection={onFlipConnection}
+                      onDeleteConnection={id => {
+                        onDeleteConnection(id);
+                        if (activeConnectionId === id) setActiveConnectionId(null);
+                      }}
+                      onApplyQuickFix={handleApplyQuickFix}
+                    />
+
                     {canvasEntries.map(entry => {
                       const fit = evalResult.layers.physicalFit.itemFits[entry.instanceId];
                       const sizes = entry.item.sizeChart ? Object.keys(entry.item.sizeChart) : null;
+                      const layerBadge = graphSummary.cardBadges[entry.instanceId];
+                      const isChainOrigin = chainFromId === entry.instanceId;
+                      const isSnapTarget = draftWire?.hoverTargetId === entry.instanceId;
+                      const isLinkedToActive = Boolean(
+                        activeConnectionId &&
+                          connections.some(
+                            c =>
+                              c.id === activeConnectionId &&
+                              (c.sourceInstanceId === entry.instanceId || c.targetInstanceId === entry.instanceId)
+                          )
+                      );
+                      const showPorts = toolMode === 'connect' || Boolean(draftWire) || Boolean(chainFromId);
+
                       return (
                         <div
                           key={entry.instanceId}
-                          style={{ left: entry.x, top: entry.y, zIndex: entry.z || 10, width: CARD_W }}
+                          style={{
+                            left: entry.x,
+                            top: entry.y,
+                            zIndex: entry.z || 10,
+                            width: CARD_W,
+                            height: CARD_H,
+                          }}
                           onPointerDown={e => handleNodePointerDown(e, entry)}
-                          className="absolute cursor-grab active:cursor-grabbing touch-none group"
+                          className={`absolute touch-none group ${
+                            toolMode === 'connect' || chainFromId
+                              ? 'cursor-crosshair'
+                              : 'cursor-grab active:cursor-grabbing'
+                          }`}
                         >
-                          <div className="relative bg-white/88 backdrop-blur-[2px] border border-obsidian/15 group-hover:border-obsidian group-hover:shadow-md p-2 transition-shadow">
+                          <div
+                            className={`relative h-full w-full flex flex-col justify-between bg-white/92 backdrop-blur-[2px] border p-2 transition-all ${
+                              isSnapTarget
+                                ? 'border-2 border-vermilion ring-4 ring-vermilion/20 shadow-xl scale-[1.02]'
+                                : isChainOrigin
+                                  ? 'border-2 border-vermilion shadow-lg'
+                                  : isLinkedToActive
+                                    ? 'border-obsidian shadow-md ring-2 ring-obsidian/15'
+                                    : 'border-obsidian/15 group-hover:border-obsidian group-hover:shadow-md'
+                            }`}
+                          >
+                            {/* 4 Magnetic Chain Anchor Ports (Drag from any dot to connect!) */}
+                            {(
+                              [
+                                ['top', '-top-1.5 left-1/2 -translate-x-1/2'],
+                                ['right', 'top-1/2 -right-1.5 -translate-y-1/2'],
+                                ['bottom', '-bottom-1.5 left-1/2 -translate-x-1/2'],
+                                ['left', 'top-1/2 -left-1.5 -translate-y-1/2'],
+                              ] as const
+                            ).map(([side, posCls]) => (
+                              <button
+                                key={side}
+                                type="button"
+                                onPointerDown={e => handlePortPointerDown(e, entry.instanceId, side)}
+                                title="Drag to another garment to chain them together"
+                                className={`absolute ${posCls} z-30 w-3 h-3 rounded-full border-2 border-white transition-all cursor-crosshair ${
+                                  showPorts
+                                    ? 'bg-vermilion opacity-100 scale-100 shadow-sm'
+                                    : 'bg-obsidian opacity-0 group-hover:opacity-100 hover:bg-vermilion hover:scale-125'
+                                }`}
+                              />
+                            ))}
+
+                            {/* Top-Left Quick Chain Trigger (Click to link without dragging) */}
+                            <button
+                              type="button"
+                              onPointerDown={e => e.stopPropagation()}
+                              onClick={e => {
+                                e.stopPropagation();
+                                if (chainFromId && chainFromId !== entry.instanceId) {
+                                  const createdId = onAddConnection(chainFromId, entry.instanceId);
+                                  setChainFromId(null);
+                                  if (createdId) setActiveConnectionId(createdId);
+                                } else {
+                                  setActiveConnectionId(null);
+                                  setChainFromId(prev => (prev === entry.instanceId ? null : entry.instanceId));
+                                }
+                              }}
+                              className={`absolute -top-2 -left-2 z-30 w-5 h-5 rounded-full flex items-center justify-center shadow transition-all ${
+                                isChainOrigin
+                                  ? 'bg-vermilion text-white opacity-100 scale-110'
+                                  : 'bg-white border border-obsidian text-obsidian hover:bg-vermilion hover:text-white hover:border-vermilion opacity-0 group-hover:opacity-100'
+                              }`}
+                              title={isChainOrigin ? 'Cancel chain link' : 'Chain this garment to another piece'}
+                            >
+                              <Link2 className="w-2.5 h-2.5" />
+                            </button>
+
                             <button
                               type="button"
                               onPointerDown={e => e.stopPropagation()}
                               onClick={() => onRemoveItem(entry.instanceId)}
-                              className="absolute -top-2 -right-2 w-5 h-5 rounded-full bg-obsidian text-white hover:bg-vermilion text-xs font-mono flex items-center justify-center shadow"
+                              className="absolute -top-2 -right-2 z-30 w-5 h-5 rounded-full bg-obsidian text-white hover:bg-vermilion text-xs font-mono flex items-center justify-center shadow"
                               title="Remove item"
                             >
                               &times;
                             </button>
-                            <div className="flex items-center justify-between text-[8px] font-mono uppercase mb-1">
-                              <span className="px-1 py-0.5 bg-obsidian text-white">
-                                {entry.item.source === 'wardrobe' ? 'OWNED' : `$${entry.item.price}`}
-                              </span>
+
+                            <div className="flex items-center justify-between text-[8px] font-mono uppercase">
+                              <div className="flex items-center gap-1">
+                                <span className="px-1 py-0.5 bg-obsidian text-white">
+                                  {entry.item.source === 'wardrobe' ? 'OWNED' : `$${entry.item.price}`}
+                                </span>
+                                {layerBadge && (
+                                  <span
+                                    className={`px-1 py-0.5 font-bold ${
+                                      layerBadge.startsWith('L') || layerBadge === 'DRAPED' || layerBadge === 'TIED WAIST'
+                                        ? 'bg-vermilion/12 text-vermilion'
+                                        : 'bg-alabaster text-neutral-600'
+                                    }`}
+                                  >
+                                    {layerBadge}
+                                  </span>
+                                )}
+                              </div>
                               <span
                                 className={`font-bold ${
                                   fit?.status === 'tight' ? 'text-crimson' : fit?.status === 'loose' ? 'text-amberpop' : 'text-jade'
@@ -911,14 +1304,16 @@ export default function CanvasStudio({
                                 ● {fit?.status?.toUpperCase() || 'IDEAL'}
                               </span>
                             </div>
-                            <div className="h-28 flex items-center justify-center py-1">
+
+                            <div className="h-[108px] flex items-center justify-center py-1">
                               <img
                                 src={entry.item.image}
                                 alt={entry.item.name}
                                 className="max-h-24 max-w-full object-contain garment-cutout-shadow pointer-events-none"
                               />
                             </div>
-                            <div className="mt-1 pt-1 border-t border-hairline/80 flex items-center justify-between gap-1">
+
+                            <div className="pt-1 border-t border-hairline/80 flex items-center justify-between gap-1">
                               <span className="text-[10px] font-medium truncate">{entry.item.name}</span>
                               {sizes ? (
                                 <select
@@ -947,7 +1342,7 @@ export default function CanvasStudio({
                 {/* Bottom Navigation Hint Pill */}
                 <div className="absolute bottom-2.5 right-3 z-20 pointer-events-none hidden sm:block">
                   <span className="bg-obsidian/80 text-white font-mono text-[9px] uppercase px-2 py-1">
-                    Scroll to Zoom • Drag Canvas to Pan • Expand for Full Studio
+                    Drag Card Port to Chain • Click Link Pill to Configure • Scroll to Zoom
                   </span>
                 </div>
               </div>
@@ -1202,6 +1597,67 @@ export default function CanvasStudio({
                     </div>
                   );
                 })}
+
+                {/* Styling Chain Telemetry Strip */}
+                {connections.length > 0 && (
+                  <div className="bg-chalk border border-obsidian/20 p-2.5 space-y-1.5">
+                    <div className="flex items-center justify-between font-mono text-[10px] uppercase">
+                      <span className="font-bold flex items-center gap-1">
+                        <Link2 className="w-3 h-3 text-vermilion" /> Styling Chain ({connections.length})
+                      </span>
+                      {viewMode !== '2d' && (
+                        <button
+                          type="button"
+                          onClick={() => setViewMode('2d')}
+                          className="text-[9px] underline text-vermilion"
+                        >
+                          Edit in 2D
+                        </button>
+                      )}
+                    </div>
+                    <div className="space-y-1">
+                      {connections.map(conn => {
+                        const src = canvasEntries.find(e => e.instanceId === conn.sourceInstanceId);
+                        const tgt = canvasEntries.find(e => e.instanceId === conn.targetInstanceId);
+                        if (!src || !tgt) return null;
+                        const diag = (evalResult.connectionDiagnostics || []).find(d => d.connectionId === conn.id);
+                        const meta = RELATION_CATALOG[conn.relation];
+                        return (
+                          <button
+                            key={conn.id}
+                            type="button"
+                            onClick={() => {
+                              setViewMode('2d');
+                              setActiveConnectionId(conn.id);
+                            }}
+                            className="w-full text-left flex items-center justify-between gap-2 bg-white border border-hairline hover:border-obsidian px-2 py-1 text-[10px] transition-colors"
+                          >
+                            <span className="truncate min-w-0">
+                              <strong className="font-medium">{src.item.name.split(' ').slice(0, 2).join(' ')}</strong>
+                              <span className="mx-1 font-mono text-[9px] text-vermilion uppercase">[{meta.shortLabel}]</span>
+                              <span>{tgt.item.name.split(' ').slice(0, 2).join(' ')}</span>
+                            </span>
+                            {diag && (
+                              <span
+                                className={`shrink-0 font-mono text-[9px] font-bold ${
+                                  diag.status === 'conflict'
+                                    ? 'text-crimson'
+                                    : diag.status === 'caution'
+                                      ? 'text-amberpop'
+                                      : diag.status === 'bonus'
+                                        ? 'text-jade'
+                                        : 'text-neutral-500'
+                                }`}
+                              >
+                                {diag.scoreDelta > 0 ? `+${diag.scoreDelta}` : diag.scoreDelta}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
           </div>

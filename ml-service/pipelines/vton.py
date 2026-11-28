@@ -30,6 +30,7 @@ def _darken(rgb: tuple[int, int, int], factor: float = 0.78) -> tuple[int, int, 
 
 def run_vton_pipeline(
     garments: list[dict[str, Any]],
+    connections: list[dict[str, Any]] | None = None,
     body_shape: str = "Hourglass",
     height: float = 168,
     chest: float = 88,
@@ -38,6 +39,7 @@ def run_vton_pipeline(
     person_image: str | None = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
+    conns = connections or []
 
     # Optional plug-in hook for cloud GPU IDM-VTON / LaDI-VTON (e.g. Replicate)
     has_gpu_token = bool(os.getenv("REPLICATE_API_TOKEN", "").strip() or os.getenv("HF_TOKEN", "").strip())
@@ -65,10 +67,21 @@ def run_vton_pipeline(
     h_mod = max(0.85, min(1.22, hips / 94.0))
     cx = W // 2
 
-    top = next((g for g in garments if g.get("category") == "tops"), None)
-    outer = next((g for g in garments if g.get("category") == "outerwear"), None)
+    uppers = [g for g in garments if g.get("category") in ("tops", "outerwear")]
     bot = next((g for g in garments if g.get("category") == "bottoms"), None)
     shoe = next((g for g in garments if g.get("category") == "shoes"), None)
+
+    over_ids = {c.get("sourceInstanceId") for c in conns if c.get("relation") in ("on-top-of", "worn-open-over")}
+    open_ids = {c.get("sourceInstanceId") for c in conns if c.get("relation") == "worn-open-over"}
+    draped_ids = {c.get("sourceInstanceId") for c in conns if c.get("relation") == "draped-over"}
+    tucked_ids = {c.get("sourceInstanceId") for c in conns if c.get("relation") in ("tucked-into", "french-tuck")}
+    cuffed_bot = bool(bot and any(c.get("sourceInstanceId") == bot.get("instanceId") and c.get("relation") == "cuffed-above" for c in conns))
+
+    torso_uppers = sorted(
+        [u for u in uppers if u.get("instanceId") not in draped_ids],
+        key=lambda g: (1 if g.get("category") == "outerwear" else 0, 1 if g.get("instanceId") in over_ids else 0),
+    )
+    draped_uppers = [u for u in uppers if u.get("instanceId") in draped_ids]
 
     if not used_person_photo:
         # Render studio editorial model figure proportioned to user's measurements
@@ -107,70 +120,89 @@ def run_vton_pipeline(
             ]
             draw.polygon(poly, fill=(*rgb, 240), outline=(15, 15, 18, 255))
         else:
+            bot_end = 464 if cuffed_bot else 488
             poly = [
                 (cx - waist_half, 260),
                 (cx + waist_half, 260),
-                (cx + hip_half + leg_extra, 488),
-                (cx + 12, 488),
+                (cx + hip_half + leg_extra, bot_end),
+                (cx + 12, bot_end),
                 (cx, 338),
-                (cx - 12, 488),
-                (cx - hip_half - leg_extra, 488),
+                (cx - 12, bot_end),
+                (cx - hip_half - leg_extra, bot_end),
             ]
             draw.polygon(poly, fill=(*rgb, 242), outline=(15, 15, 18, 255))
         draw.rectangle([cx - waist_half, 256, cx + waist_half, 270], fill=(*dark, 255))
 
-    # Top layer
-    if top:
-        rgb = _color_rgb(top.get("color", "black"))
-        sil = top.get("silhouette", "tailored")
-        pad = 12 if sil == "oversized" else 5 if sil == "relaxed" else 0
-        hem_y = 286 if sil == "oversized" else 264
-        poly = [
-            (cx - sh_half - pad, 130),
-            (cx + sh_half + pad, 130),
-            (cx + waist_half + pad, hem_y),
-            (cx - waist_half - pad, hem_y),
-        ]
-        draw.polygon(poly, fill=(*rgb, 240), outline=(15, 15, 18, 255))
-
-    # Outerwear architectural open-front coat/blazer layer
-    if outer:
-        rgb = _color_rgb(outer.get("color", "vermilion"))
+    # Ordered upper-body chain layers (base -> mid -> outer)
+    for idx, layer in enumerate(torso_uppers):
+        rgb = _color_rgb(layer.get("color", "black"))
         dark = _darken(rgb)
-        is_trench = "trench" in outer.get("name", "").lower()
-        hem_y = 420 if is_trench else 318
-        # Left lapel panel + sleeve
+        sil = layer.get("silhouette", "tailored")
+        inst_id = layer.get("instanceId")
+        is_open = inst_id in open_ids or (layer.get("category") == "outerwear" and inst_id not in over_ids)
+
+        if is_open:
+            is_trench = "trench" in layer.get("name", "").lower() or layer.get("garmentType") == "trench"
+            hem_y = 420 if is_trench else 318
+            ex = idx * 4
+            draw.polygon(
+                [
+                    (cx - sh_half - 14 - ex, 126),
+                    (cx - 14, 126),
+                    (cx - 8, 215),
+                    (cx - 18, hem_y),
+                    (cx - sh_half - 10 - ex, hem_y),
+                    (cx - sh_half - 12 - ex, 188),
+                    (cx - sh_half - 34 - ex, 274),
+                    (cx - sh_half - 48 - ex, 268),
+                ],
+                fill=(*rgb, 244),
+                outline=(15, 15, 18, 255),
+            )
+            draw.polygon(
+                [
+                    (cx + sh_half + 14 + ex, 126),
+                    (cx + 14, 126),
+                    (cx + 8, 215),
+                    (cx + 18, hem_y),
+                    (cx + sh_half + 10 + ex, hem_y),
+                    (cx + sh_half + 12 + ex, 188),
+                    (cx + sh_half + 34 + ex, 274),
+                    (cx + sh_half + 48 + ex, 268),
+                ],
+                fill=(*rgb, 244),
+                outline=(15, 15, 18, 255),
+            )
+            draw.line([(cx - 14, 126), (cx - 26, 210), (cx - 8, 215)], fill=(*dark, 255), width=3)
+            draw.line([(cx + 14, 126), (cx + 26, 210), (cx + 8, 215)], fill=(*dark, 255), width=3)
+        else:
+            pad = (12 if sil == "oversized" else 5 if sil == "relaxed" else 0) + idx * 5
+            is_tucked = inst_id in tucked_ids
+            hem_y = 260 if is_tucked else (276 if idx == 0 and len(torso_uppers) > 1 else (286 if sil == "oversized" else 264 - idx * 5))
+            poly = [
+                (cx - sh_half - pad, 130 - idx * 2),
+                (cx + sh_half + pad, 130 - idx * 2),
+                (cx + waist_half + pad, hem_y),
+                (cx - waist_half - pad, hem_y),
+            ]
+            draw.polygon(poly, fill=(*rgb, 242), outline=(15, 15, 18, 255))
+
+    # Shoulder-draped knits/sweaters
+    for drape in draped_uppers:
+        rgb = _color_rgb(drape.get("color", "navy"))
         draw.polygon(
             [
-                (cx - sh_half - 14, 126),
-                (cx - 14, 126),
-                (cx - 8, 215),
-                (cx - 18, hem_y),
-                (cx - sh_half - 10, hem_y),
-                (cx - sh_half - 12, 188),
-                (cx - sh_half - 34, 274),
-                (cx - sh_half - 48, 268),
+                (cx - sh_half - 16, 128),
+                (cx + sh_half + 16, 128),
+                (cx + sh_half + 2, 194),
+                (cx + 22, 174),
+                (cx, 158),
+                (cx - 22, 174),
+                (cx - sh_half - 2, 194),
             ],
-            fill=(*rgb, 244),
+            fill=(*rgb, 245),
             outline=(15, 15, 18, 255),
         )
-        # Right lapel panel + sleeve
-        draw.polygon(
-            [
-                (cx + sh_half + 14, 126),
-                (cx + 14, 126),
-                (cx + 8, 215),
-                (cx + 18, hem_y),
-                (cx + sh_half + 10, hem_y),
-                (cx + sh_half + 12, 188),
-                (cx + sh_half + 34, 274),
-                (cx + sh_half + 48, 268),
-            ],
-            fill=(*rgb, 244),
-            outline=(15, 15, 18, 255),
-        )
-        draw.line([(cx - 14, 126), (cx - 26, 210), (cx - 8, 215)], fill=(*dark, 255), width=3)
-        draw.line([(cx + 14, 126), (cx + 26, 210), (cx + 8, 215)], fill=(*dark, 255), width=3)
 
     # Footwear
     if shoe:
